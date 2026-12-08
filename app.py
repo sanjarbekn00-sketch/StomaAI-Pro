@@ -24,14 +24,17 @@ from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 from fpdf import FPDF
+from fpdf.fonts import FontFace
 from google import genai
 from google.genai import types
 from PIL import Image
 
 import backup_core
 import booking_core as bk
+import plan_core as plan
 import telegram_core as tg
 
 # --- 0. НАСТРОЙКИ СТРАНИЦЫ (должно быть первым вызовом st.*) ---
@@ -123,6 +126,23 @@ def _run(sql: str, params: tuple = (), fetch: str | None = None, commit: bool = 
             if commit:
                 conn.commit()
             return result
+        finally:
+            cur.close()
+
+
+def _run_batch(statements: list[tuple[str, tuple]]) -> None:
+    """Несколько запросов одной транзакцией и одним соединением (быстрее для Supabase)."""
+    if not statements:
+        return
+    with closing(db_connect()) as conn:
+        cur = conn.cursor()
+        try:
+            for sql, params in statements:
+                cur.execute(sql.replace("?", PH), params)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cur.close()
 
@@ -265,6 +285,58 @@ def init_db() -> None:
            )""",
         commit=True,
     )
+    # Прайс-лист клиники (ведет администратор). Цены целыми числами в валюте клиники.
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS price_list (
+               id {id_col},
+               category TEXT,
+               name TEXT NOT NULL,
+               price BIGINT NOT NULL DEFAULT 0,
+               per_tooth INTEGER NOT NULL DEFAULT 0,
+               active INTEGER NOT NULL DEFAULT 1,
+               created TEXT NOT NULL
+           )""",
+        commit=True,
+    )
+    # План лечения пациента. status: draft / active / done / cancelled (см. plan_core).
+    # visit_id: визит, из заключения которого ИИ предложил черновик (если был).
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS treatment_plans (
+               id {id_col},
+               patient_id BIGINT NOT NULL,
+               doctor_id BIGINT NOT NULL,
+               title TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'draft',
+               discount INTEGER NOT NULL DEFAULT 0,
+               note TEXT,
+               visit_id BIGINT,
+               created TEXT NOT NULL,
+               changed TEXT
+           )""",
+        commit=True,
+    )
+    # Строки плана: фаза I–IV, зуб(ы) по FDI, услуга. Название и цена копируются
+    # из прайса, чтобы смета не менялась, если прайс потом поправят.
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS plan_items (
+               id {id_col},
+               plan_id BIGINT NOT NULL,
+               phase INTEGER NOT NULL DEFAULT 2,
+               service_id BIGINT,
+               tooth TEXT,
+               name TEXT NOT NULL,
+               qty INTEGER NOT NULL DEFAULT 1,
+               price BIGINT NOT NULL DEFAULT 0,
+               discount INTEGER NOT NULL DEFAULT 0,
+               note TEXT,
+               done INTEGER NOT NULL DEFAULT 0,
+               done_at TEXT,
+               paid INTEGER NOT NULL DEFAULT 0,
+               paid_at TEXT,
+               created TEXT NOT NULL
+           )""",
+        commit=True,
+    )
     if USE_PG:
         for col, typ in DOCTOR_COLUMNS:
             _run(f"ALTER TABLE doctors ADD COLUMN IF NOT EXISTS {col} {typ}", commit=True)
@@ -288,6 +360,8 @@ def init_db() -> None:
         _run("ALTER TABLE appointments ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE patient_signups ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE patient_codes ENABLE ROW LEVEL SECURITY", commit=True)
+        for table in ("price_list", "treatment_plans", "plan_items"):
+            _run(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY", commit=True)
     else:
         cols = {row[1] for row in _run("PRAGMA table_info(patients)", fetch="all")}
         if "complaint" not in cols:
@@ -315,6 +389,9 @@ def init_db() -> None:
     _run("CREATE INDEX IF NOT EXISTS idx_appt_doctor ON appointments (doctor_id, start_at)",
          commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_appt_patient ON appointments (patient_id)", commit=True)
+    _run("CREATE INDEX IF NOT EXISTS idx_plans_patient ON treatment_plans (patient_id)",
+         commit=True)
+    _run("CREATE INDEX IF NOT EXISTS idx_plan_items_plan ON plan_items (plan_id)", commit=True)
     # Последняя защита от двойной записи: в одно время у врача одна живая запись
     _run("CREATE UNIQUE INDEX IF NOT EXISTS uq_appt_slot ON appointments (doctor_id, start_at) "
          "WHERE status IN ('booked', 'done', 'no_show')", commit=True)
@@ -398,6 +475,14 @@ AUDIT_ACTIONS = {
     "doctor_approve": "✅ Одобрил заявку врача",
     "doctor_reject": "🚫 Отклонил заявку врача",
     "patient_login_settings": "🙂⚙️ Изменил способы входа пациентов",
+    "price_list": "💰 Изменил прайс-лист",
+    "plan_create": "🧾 Создал план лечения",
+    "plan_ai": "🤖 ИИ предложил черновик плана",
+    "plan_edit": "✏️ Изменил план лечения",
+    "plan_status": "🔄 Изменил статус плана",
+    "plan_paid": "💵 Отметил оплату по плану",
+    "plan_delete": "🗑 Удалил план лечения",
+    "plan_pdf": "📄 Скачал смету",
 }
 AUDIT_SHOW_LIMIT = 2000      # сколько последних записей показывать в журнале
 
@@ -527,6 +612,9 @@ def delete_patient(pid: int, did: int) -> None:
     _run("DELETE FROM patients WHERE patient_id = ?", (pid,), commit=True)
     _run("DELETE FROM appointments WHERE patient_id = ? AND doctor_id = ?", (pid, did),
          commit=True)
+    _run("DELETE FROM plan_items WHERE plan_id IN "
+         "(SELECT id FROM treatment_plans WHERE patient_id = ?)", (pid,), commit=True)
+    _run("DELETE FROM treatment_plans WHERE patient_id = ?", (pid,), commit=True)
     _run("DELETE FROM patient_cards WHERE id = ? AND doctor_id = ?", (pid, did), commit=True)
 
 
@@ -671,7 +759,7 @@ def delete_record(rec_id: int, did: int) -> None:
 
 
 # Клиника (шапка PDF-протокола). Одна запись на всё приложение.
-CLINIC_FIELDS = ("name", "address", "phone", "extra", "logo")
+CLINIC_FIELDS = ("name", "address", "phone", "extra", "logo", "currency")
 LOGO_MAX_SIDE = 600     # px: логотип ужимаем, чтобы база и PDF оставались легкими
 
 
@@ -702,6 +790,165 @@ def logo_to_b64(uploaded) -> str:
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def currency() -> str:
+    """Валюта смет: задается в «💰 Прайс-лист», по умолчанию сум."""
+    return (get_clinic().get("currency") or "").strip() or plan.DEFAULT_CURRENCY
+
+
+def money(amount) -> str:
+    return plan.money(amount, currency())
+
+
+# Прайс-лист услуг
+SERVICE_FIELDS = ("id", "category", "name", "price", "per_tooth", "active")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def list_services(active_only: bool = False) -> list[dict]:
+    where = " WHERE active = 1" if active_only else ""
+    rows = _run(f"SELECT {', '.join(SERVICE_FIELDS)} FROM price_list{where} "
+                "ORDER BY category, name, id", fetch="all") or []
+    result = []
+    for r in rows:
+        d = dict(zip(SERVICE_FIELDS, r))
+        d["price"] = int(d["price"] or 0)
+        d["per_tooth"] = bool(d["per_tooth"])
+        d["active"] = bool(d["active"])
+        d["category"] = d["category"] or ""
+        result.append(d)
+    return result
+
+
+def save_price_list(added: list[dict], updated: list[dict], deleted: list[int]) -> None:
+    """Изменения прайса одной транзакцией. Уже составленные планы не меняются:
+    в них хранится копия названия и цены."""
+    stmts: list[tuple[str, tuple]] = []
+    for sid in deleted:
+        stmts.append(("DELETE FROM price_list WHERE id = ?", (sid,)))
+    for s in updated:
+        stmts.append(("UPDATE price_list SET category = ?, name = ?, price = ?, per_tooth = ?, "
+                      "active = ? WHERE id = ?",
+                      (s["category"], s["name"], s["price"], int(s["per_tooth"]),
+                       int(s["active"]), s["id"])))
+    for s in added:
+        stmts.append(("INSERT INTO price_list (category, name, price, per_tooth, active, created) "
+                      "VALUES (?, ?, ?, ?, ?, ?)",
+                      (s["category"], s["name"], s["price"], int(s["per_tooth"]),
+                       int(s.get("active", True)), _now())))
+    _run_batch(stmts)
+    list_services.clear()
+
+
+# Планы лечения. Врач видит планы только своих пациентов (по карточке).
+PLAN_FIELDS = ("id", "patient_id", "doctor_id", "title", "status", "discount", "note",
+               "visit_id", "created", "changed")
+ITEM_FIELDS = ("id", "phase", "service_id", "tooth", "name", "qty", "price", "discount",
+               "note", "done", "done_at", "paid", "paid_at")
+_PLAN_SELECT = ", ".join(f"t.{f}" for f in PLAN_FIELDS)
+
+
+def _plan_rows(where: str, params: tuple) -> list[dict]:
+    rows = _run(f"SELECT {_PLAN_SELECT} FROM treatment_plans t "
+                f"JOIN patient_cards c ON c.id = t.patient_id WHERE {where} "
+                "ORDER BY t.id DESC", params, fetch="all") or []
+    return [dict(zip(PLAN_FIELDS, r)) for r in rows]
+
+
+def list_plans(pid: int, did: int) -> list[dict]:
+    return _plan_rows("t.patient_id = ? AND c.doctor_id = ?", (pid, did))
+
+
+def get_plan(plan_id: int, did: int) -> dict | None:
+    rows = _plan_rows("t.id = ? AND c.doctor_id = ?", (plan_id, did))
+    return rows[0] if rows else None
+
+
+def list_portal_plans(pid: int) -> list[dict]:
+    """Планы для кабинета пациента: только согласованные и завершенные."""
+    marks = ", ".join("?" * len(plan.PATIENT_VISIBLE))
+    return _plan_rows(f"t.patient_id = ? AND t.status IN ({marks})",
+                      (pid, *plan.PATIENT_VISIBLE))
+
+
+def list_plan_items(plan_id: int) -> list[dict]:
+    rows = _run(f"SELECT {', '.join(ITEM_FIELDS)} FROM plan_items WHERE plan_id = ? "
+                "ORDER BY phase, id", (plan_id,), fetch="all") or []
+    items = []
+    for r in rows:
+        d = dict(zip(ITEM_FIELDS, r))
+        d["done"], d["paid"] = bool(d["done"]), bool(d["paid"])
+        d["price"] = int(d["price"] or 0)
+        items.append(d)
+    return items
+
+
+def _item_insert(plan_id: int, item: dict) -> tuple[str, tuple]:
+    now = _now()
+    return ("INSERT INTO plan_items (plan_id, phase, service_id, tooth, name, qty, price, "
+            "discount, note, done, done_at, paid, paid_at, created) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (plan_id, plan.to_int(item.get("phase"), 2), item.get("service_id"),
+             item.get("tooth") or "", item["name"], plan.to_int(item.get("qty"), 1),
+             plan.to_int(item.get("price")), plan.to_int(item.get("discount")),
+             item.get("note") or "", int(bool(item.get("done"))),
+             now if item.get("done") else None, int(bool(item.get("paid"))),
+             now if item.get("paid") else None, now))
+
+
+def create_plan(pid: int, did: int, title: str, items: list[dict] | None = None,
+                visit_id: int | None = None) -> int:
+    now = _now()
+    row = _run("INSERT INTO treatment_plans (patient_id, doctor_id, title, status, discount, "
+               "note, visit_id, created, changed) VALUES (?, ?, ?, 'draft', 0, '', ?, ?, ?) "
+               "RETURNING id", (pid, did, title, visit_id, now, now), fetch="one", commit=True)
+    plan_id = int(row[0])
+    _run_batch([_item_insert(plan_id, i) for i in (items or [])])
+    return plan_id
+
+
+def update_plan(plan_id: int, did: int, title: str, status: str, discount: int,
+                note: str) -> None:
+    if not get_plan(plan_id, did):
+        return
+    _run("UPDATE treatment_plans SET title = ?, status = ?, discount = ?, note = ?, changed = ? "
+         "WHERE id = ?", (title, status, discount, note, _now(), plan_id), commit=True)
+
+
+def save_plan_items(plan_id: int, did: int, added: list[dict], updated: list[dict],
+                    deleted: list[int]) -> None:
+    """Изменения таблицы плана одной транзакцией. Время отметок «выполнено»
+    и «оплачено» ставится, когда галочку включили, и стирается, когда сняли."""
+    if not get_plan(plan_id, did):
+        return
+    old = {i["id"]: i for i in list_plan_items(plan_id)}
+    now = _now()
+    stmts: list[tuple[str, tuple]] = []
+    for iid in deleted:
+        stmts.append(("DELETE FROM plan_items WHERE id = ? AND plan_id = ?", (iid, plan_id)))
+    for it in updated:
+        prev = old.get(it["id"])
+        if not prev:
+            continue
+        done_at = (prev["done_at"] or now) if it["done"] else None
+        paid_at = (prev["paid_at"] or now) if it["paid"] else None
+        stmts.append(("UPDATE plan_items SET phase = ?, tooth = ?, name = ?, qty = ?, price = ?, "
+                      "discount = ?, note = ?, done = ?, done_at = ?, paid = ?, paid_at = ? "
+                      "WHERE id = ? AND plan_id = ?",
+                      (it["phase"], it["tooth"], it["name"], it["qty"], it["price"],
+                       it["discount"], it["note"], int(it["done"]), done_at, int(it["paid"]),
+                       paid_at, it["id"], plan_id)))
+    stmts.extend(_item_insert(plan_id, i) for i in added)
+    stmts.append(("UPDATE treatment_plans SET changed = ? WHERE id = ?", (now, plan_id)))
+    _run_batch(stmts)
+
+
+def delete_plan(plan_id: int, did: int) -> None:
+    if not get_plan(plan_id, did):
+        return
+    _run_batch([("DELETE FROM plan_items WHERE plan_id = ?", (plan_id,)),
+                ("DELETE FROM treatment_plans WHERE id = ?", (plan_id,))])
 
 
 # Врачи
@@ -1429,13 +1676,8 @@ class ProtocolPDF(FPDF):
         self.cell(0, 4, f"Стр. {self.page_no()} из {{nb}}", align="R")
 
 
-def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict) -> bytes:
-    """Фирменный протокол консультации.
-
-    visit: id, date, complaint, analysis, doctor_note
-    patient: name, birth_year, phone, dental_formula
-    clinic: name, address, phone, extra, logo (PNG в base64)
-    """
+def _new_pdf(footer: str) -> tuple[ProtocolPDF, object, str]:
+    """Пустой фирменный A4: шрифты, поля, первая страница. Возвращает (pdf, prep, family)."""
     regular, bold = _find_fonts()
     if regular:
         prep = _strip_md
@@ -1444,8 +1686,6 @@ def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict)
         def prep(t: str) -> str:
             return _strip_md(t).encode("latin-1", "replace").decode("latin-1")
 
-    clinic_name = (clinic.get("name") or "").strip() or "StomaAI PRO"
-    footer = f"{clinic_name} · Протокол № {visit.get('id', '')} · сформирован в StomaAI PRO"
     family = "DejaVu" if regular else "Helvetica"
     pdf = ProtocolPDF(family, prep, footer)
     if regular:
@@ -1454,6 +1694,76 @@ def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict)
     pdf.set_margins(15, 14, 15)
     pdf.set_auto_page_break(auto=True, margin=18)
     pdf.add_page()
+    return pdf, prep, family
+
+
+def _pdf_clinic_header(pdf: ProtocolPDF, clinic: dict, prep, font) -> None:
+    """Шапка клиники: логотип, название, контакты и бирюзовая линия."""
+    L, W = pdf.l_margin, pdf.epw
+    clinic_name = (clinic.get("name") or "").strip() or "StomaAI PRO"
+    top = pdf.get_y()
+    text_x = L
+    logo_b64 = clinic.get("logo") or ""
+    if logo_b64:
+        try:
+            logo = Image.open(io.BytesIO(base64.b64decode(logo_b64)))
+            ratio = logo.width / max(logo.height, 1)
+            lh = 20.0
+            lw = min(lh * ratio, 45.0)
+            lh = lw / ratio
+            pdf.image(logo, x=L, y=top, w=lw, h=lh)
+            text_x = L + lw + 5
+        except Exception:  # noqa: BLE001  битый логотип не должен ломать документ
+            text_x = L
+    pdf.set_xy(text_x, top)
+    font(15, "B", PDF_ACCENT)
+    pdf.multi_cell(L + W - text_x, 7, prep(clinic_name), new_x="LEFT", new_y="NEXT")
+    contacts = [clinic.get("address"), clinic.get("phone")]
+    contacts = [c.strip() for c in contacts if (c or "").strip()]
+    font(9, "", PDF_MUTED)
+    if contacts:
+        pdf.multi_cell(L + W - text_x, 4.6, prep("   ·   ".join(contacts)),
+                       new_x="LEFT", new_y="NEXT")
+    for extra in (clinic.get("extra") or "").strip().splitlines():
+        if extra.strip():
+            pdf.multi_cell(L + W - text_x, 4.6, prep(extra.strip()), new_x="LEFT", new_y="NEXT")
+    bottom = max(pdf.get_y(), top + (20 if text_x > L else 0)) + 3
+    pdf.set_fill_color(*PDF_ACCENT)
+    pdf.rect(L, bottom, W, 0.9, style="F")
+    pdf.set_xy(L, bottom + 5)
+
+
+def _pdf_info_box(pdf: ProtocolPDF, rows: list[tuple[str, str, str, str]], prep, font) -> None:
+    """Серый блок «подпись: значение» в две колонки (данные пациента)."""
+    L, W = pdf.l_margin, pdf.epw
+    box_y = pdf.get_y()
+    row_h, half = 10.5, W / 2
+    pdf.set_fill_color(*PDF_LIGHT)
+    pdf.rect(L, box_y, W, row_h * len(rows) + 3, style="F")
+    for i, (l1, v1, l2, v2) in enumerate(rows):
+        y = box_y + 2 + i * row_h
+        for j, (label, value) in enumerate(((l1, v1), (l2, v2))):
+            x = L + 4 + j * half
+            pdf.set_xy(x, y)
+            font(7.5, "", PDF_MUTED)
+            pdf.cell(half - 8, 3.8, label.upper())
+            pdf.set_xy(x, y + 3.9)
+            font(10.5, "B", PDF_TEXT)
+            pdf.cell(half - 8, 5.5, prep(str(value))[:60])
+    pdf.set_xy(L, box_y + row_h * len(rows) + 3)
+    pdf.ln(2)
+
+
+def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict) -> bytes:
+    """Фирменный протокол консультации.
+
+    visit: id, date, complaint, analysis, doctor_note
+    patient: name, birth_year, phone, dental_formula
+    clinic: name, address, phone, extra, logo (PNG в base64)
+    """
+    clinic_name = (clinic.get("name") or "").strip() or "StomaAI PRO"
+    footer = f"{clinic_name} · Протокол № {visit.get('id', '')} · сформирован в StomaAI PRO"
+    pdf, prep, family = _new_pdf(footer)
     L, W = pdf.l_margin, pdf.epw
 
     def font(size: float, style: str = "", color=PDF_TEXT) -> None:
@@ -1544,36 +1854,7 @@ def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict)
             rich(s.strip("*") if is_bold else s, 10, "B" if is_bold else "")
 
     # ---------- Шапка клиники ----------
-    top = pdf.get_y()
-    text_x = L
-    logo_b64 = clinic.get("logo") or ""
-    if logo_b64:
-        try:
-            logo = Image.open(io.BytesIO(base64.b64decode(logo_b64)))
-            ratio = logo.width / max(logo.height, 1)
-            lh = 20.0
-            lw = min(lh * ratio, 45.0)
-            lh = lw / ratio
-            pdf.image(logo, x=L, y=top, w=lw, h=lh)
-            text_x = L + lw + 5
-        except Exception:  # noqa: BLE001  битый логотип не должен ломать протокол
-            text_x = L
-    pdf.set_xy(text_x, top)
-    font(15, "B", PDF_ACCENT)
-    pdf.multi_cell(L + W - text_x, 7, prep(clinic_name), new_x="LEFT", new_y="NEXT")
-    contacts = [clinic.get("address"), clinic.get("phone")]
-    contacts = [c.strip() for c in contacts if (c or "").strip()]
-    font(9, "", PDF_MUTED)
-    if contacts:
-        pdf.multi_cell(L + W - text_x, 4.6, prep("   ·   ".join(contacts)),
-                       new_x="LEFT", new_y="NEXT")
-    for extra in (clinic.get("extra") or "").strip().splitlines():
-        if extra.strip():
-            pdf.multi_cell(L + W - text_x, 4.6, prep(extra.strip()), new_x="LEFT", new_y="NEXT")
-    bottom = max(pdf.get_y(), top + (20 if text_x > L else 0)) + 3
-    pdf.set_fill_color(*PDF_ACCENT)
-    pdf.rect(L, bottom, W, 0.9, style="F")
-    pdf.set_xy(L, bottom + 5)
+    _pdf_clinic_header(pdf, clinic, prep, font)
 
     # ---------- Заголовок ----------
     font(16, "B", PDF_TEXT)
@@ -1591,22 +1872,7 @@ def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict)
         ("Год рождения", age, "Лечащий врач", doctor_name or "—"),
         ("Телефон", patient.get("phone") or "—", "Протокол №", str(visit.get("id", ""))),
     ]
-    box_y = pdf.get_y()
-    row_h, half = 10.5, W / 2
-    pdf.set_fill_color(*PDF_LIGHT)
-    pdf.rect(L, box_y, W, row_h * len(rows) + 3, style="F")
-    for i, (l1, v1, l2, v2) in enumerate(rows):
-        y = box_y + 2 + i * row_h
-        for j, (label, value) in enumerate(((l1, v1), (l2, v2))):
-            x = L + 4 + j * half
-            pdf.set_xy(x, y)
-            font(7.5, "", PDF_MUTED)
-            pdf.cell(half - 8, 3.8, label.upper())
-            pdf.set_xy(x, y + 3.9)
-            font(10.5, "B", PDF_TEXT)
-            pdf.cell(half - 8, 5.5, prep(str(value))[:60])
-    pdf.set_xy(L, box_y + row_h * len(rows) + 3)
-    pdf.ln(2)
+    _pdf_info_box(pdf, rows, prep, font)
 
     # ---------- Жалобы ----------
     if (visit.get("complaint") or "").strip():
@@ -1726,6 +1992,187 @@ def cached_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict
     return build_pdf(visit, patient, doctor_name, clinic)
 
 
+def build_estimate_pdf(plan_d: dict, items: list[dict], patient: dict, doctor_name: str | None,
+                       clinic: dict, cur: str) -> bytes:
+    """Фирменная смета: план лечения по фазам I–IV, суммы, подписи врача и пациента.
+
+    plan_d: id, title, status, discount, note, created
+    items: строки плана (phase, tooth, name, qty, price, discount, done, paid)
+    """
+    clinic_name = (clinic.get("name") or "").strip() or "StomaAI PRO"
+    footer = f"{clinic_name} · Смета № {plan_d.get('id', '')} · сформирована в StomaAI PRO"
+    pdf, prep, family = _new_pdf(footer)
+    L, W = pdf.l_margin, pdf.epw
+
+    def font(size: float, style: str = "", color=PDF_TEXT) -> None:
+        pdf.set_font(family, style, size)
+        pdf.set_text_color(*color)
+
+    def para(text: str, size: float = 10, style: str = "", color=PDF_TEXT, h: float = 5.2) -> None:
+        font(size, style, color)
+        pdf.multi_cell(0, h, prep(text).strip(), new_x="LMARGIN", new_y="NEXT")
+
+    def need(space: float) -> None:
+        if pdf.get_y() + space > pdf.h - pdf.b_margin:
+            pdf.add_page()
+
+    def m(n) -> str:
+        return plan.money(n, cur)
+
+    _pdf_clinic_header(pdf, clinic, prep, font)
+
+    font(16, "B", PDF_TEXT)
+    pdf.cell(0, 8, "ПЛАН ЛЕЧЕНИЯ И СМЕТА", align="C", new_x="LMARGIN", new_y="NEXT")
+    font(9, "", PDF_MUTED)
+    pdf.cell(0, 5, prep(f"№ {plan_d.get('id', '')} от {_ru_date(str(plan_d.get('created', '')))[:10]}"
+                        f" · {plan_d.get('title') or ''}"),
+             align="C", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(4)
+
+    year = patient.get("birth_year")
+    age = f"{year} ({years_word(datetime.now().year - int(year))})" if year else "—"
+    status = plan.STATUSES.get(plan_d.get("status"), "").split(" (")[0]
+    _pdf_info_box(pdf, [
+        ("Пациент", patient.get("name") or "—", "Лечащий врач", doctor_name or "—"),
+        ("Год рождения", age, "Статус плана", _strip_md(status).strip() or "—"),
+        ("Телефон", patient.get("phone") or "—", "Дата сметы", f"{datetime.now():%d.%m.%Y}"),
+    ], prep, font)
+
+    totals = plan.plan_totals(items, plan_d.get("discount") or 0)
+    show_status = any(i.get("done") or i.get("paid") for i in items)
+    # ширины колонок, мм: № | Зуб | Услуга | Кол. | Цена | Скидка | Сумма | [Отметки]
+    widths = [7, 15, 0, 10, 25, 15, 27] + ([19] if show_status else [])
+    widths[2] = W - sum(widths)
+    heads = ["№", "Зуб", "Услуга", "Кол.", "Цена", "Скидка", "Сумма"] + (
+        ["Отметки"] if show_status else [])
+    aligns = ["C", "C", "L", "C", "R", "C", "R"] + (["C"] if show_status else [])
+
+    n = 0
+    for ph, title in plan.PHASES.items():
+        ph_items = [i for i in items if plan.to_int(i.get("phase"), 2) == ph]
+        if not ph_items:
+            continue
+        need(28)
+        pdf.ln(3)
+        y = pdf.get_y()
+        pdf.set_fill_color(*PDF_ACCENT)
+        pdf.rect(L, y, 1.6, 7, style="F")
+        pdf.set_xy(L + 4, y)
+        sub = prep(m(totals["by_phase"].get(ph, 0)))
+        font(10, "B", PDF_TEXT)
+        sub_w = pdf.get_string_width(sub) + 4
+        size = 11.0
+        font(size, "B", PDF_ACCENT)
+        while size > 8 and pdf.get_string_width(prep(title)) > W - 4 - sub_w:
+            size -= 0.5
+            font(size, "B", PDF_ACCENT)
+        pdf.cell(W - 4 - sub_w, 7, prep(title))
+        font(10, "B", PDF_TEXT)
+        pdf.cell(sub_w, 7, sub, align="R", new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1.5)
+        font(8.5, "", PDF_TEXT)
+        pdf.set_draw_color(203, 213, 225)
+        pdf.set_fill_color(255, 255, 255)   # иначе строки зальются цветом полоски фазы
+        pdf.set_line_width(0.2)
+        with pdf.table(col_widths=widths, width=W, text_align=aligns, line_height=4.6,
+                       borders_layout="HORIZONTAL_LINES", padding=1.2,
+                       headings_style=FontFace(emphasis="BOLD", size_pt=7.5, color=PDF_MUTED,
+                                               fill_color=PDF_LIGHT)) as table:
+            row = table.row()
+            for h in heads:
+                row.cell(h)
+            for it in ph_items:
+                n += 1
+                row = table.row()
+                disc = plan.to_int(it.get("discount"))
+                cells = [str(n), it.get("tooth") or "—", prep(it.get("name") or ""),
+                         str(plan.to_int(it.get("qty"), 1)), m(it.get("price")),
+                         f"{disc}%" if disc else "—", m(plan.item_sum(it))]
+                if show_status:
+                    marks = [w for w, f in (("выполн.", it.get("done")), ("оплач.", it.get("paid")))
+                             if f]
+                    cells.append(", ".join(marks) or "—")
+                for c in cells:
+                    row.cell(prep(c))
+
+    if not items:
+        para("В плане пока нет услуг.", 10, "", PDF_MUTED)
+
+    # ---------- Итоги ----------
+    pdf.ln(5)
+    lines = [("Сумма по прайсу", m(totals["gross"]), False)]
+    if totals["discount"]:
+        pd = plan.to_int(plan_d.get("discount"))
+        label = "Скидка" + (f" (в т.ч. общая {pd}%)" if pd else "")
+        lines.append((label, "−" + m(totals["discount"]), False))
+    lines.append(("ИТОГО К ОПЛАТЕ", m(totals["total"]), True))
+    if totals["paid"]:
+        lines.append(("Оплачено", m(totals["paid"]), False))
+        lines.append(("Осталось оплатить", m(totals["remaining"]), True))
+    need(9 * len(lines) + 6)
+    box_w = 105
+    x0 = L + W - box_w
+    y = pdf.get_y()
+    pdf.set_fill_color(*PDF_LIGHT)
+    pdf.rect(x0, y, box_w, 7.5 * len(lines) + 4, style="F")
+    pdf.set_xy(x0, y + 2)
+    for label, value, strong in lines:
+        font(11 if strong else 9.5, "B" if strong else "", PDF_ACCENT if strong else PDF_TEXT)
+        pdf.set_x(x0 + 4)
+        pdf.cell(box_w * 0.5, 7.5, prep(label))
+        pdf.cell(box_w * 0.5 - 8, 7.5, prep(value), align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_y(y + 7.5 * len(lines) + 6)
+
+    if (plan_d.get("note") or "").strip():
+        need(16)
+        pdf.ln(2)
+        para("Комментарий врача", 10, "B", PDF_DOCTOR)
+        para(plan_d["note"], 9.5)
+
+    pdf.ln(4)
+    need(20)
+    pdf.set_fill_color(*PDF_WARN_BG)
+    pdf.set_draw_color(*PDF_WARN_BORDER)
+    pdf.set_line_width(0.3)
+    font(8.5, "", PDF_TEXT)
+    pdf.multi_cell(
+        0, 4.4,
+        prep("Смета предварительная. Объем лечения и стоимость могут измениться, если при "
+             "лечении изменится клиническая ситуация; об этом врач сообщит заранее. "
+             "Окончательный план лечения определяет лечащий врач после очного осмотра."),
+        border=1, fill=True, padding=3, new_x="LMARGIN", new_y="NEXT",
+    )
+
+    # ---------- Подписи ----------
+    pdf.ln(10)
+    need(30)
+    y = pdf.get_y()
+    half = W / 2
+    pdf.set_draw_color(*PDF_TEXT)
+    pdf.set_line_width(0.3)
+    for j, (label, name) in enumerate((("Лечащий врач", doctor_name or ""),
+                                       ("С планом и сметой ознакомлен(а), согласен(на)",
+                                        patient.get("name") or ""))):
+        x = L + j * half
+        pdf.set_xy(x, y)
+        font(8.5, "", PDF_MUTED)
+        pdf.cell(half - 8, 5, prep(label))
+        pdf.line(x, y + 16, x + half - 10, y + 16)
+        pdf.set_xy(x, y + 17)
+        font(8, "", PDF_MUTED)
+        pdf.cell(half - 10, 4, prep(f"(подпись)   {name}"))
+    pdf.set_xy(L, y + 24)
+    font(9, "", PDF_MUTED)
+    pdf.cell(0, 5, f"Дата: {datetime.now():%d.%m.%Y}")
+    return bytes(pdf.output())
+
+
+@st.cache_data(show_spinner=False, max_entries=200)
+def cached_estimate_pdf(plan_d: dict, items: list[dict], patient: dict, doctor_name: str | None,
+                        clinic: dict, cur: str) -> bytes:
+    return build_estimate_pdf(plan_d, items, patient, doctor_name, clinic, cur)
+
+
 def safe_filename(text: str) -> str:
     text = re.sub(r"[^\w\-]+", "_", text, flags=re.UNICODE).strip("_")
     return text[:40] or "patient"
@@ -1836,6 +2283,27 @@ def run_chat(patient: dict | None, complaint: str, analysis: str, img: Image.Ima
         ),
     )
     return _response_text(resp)
+
+
+def run_plan_draft(patient: dict | None, complaint: str, analysis: str, doctor_note: str,
+                   services: list[dict]) -> tuple[list[dict], list[str]]:
+    """Черновик плана лечения по заключению визита. Отдельная инструкция (не ULTRA_PROMPT):
+    ИИ выбирает услуги только из прайс-листа и отвечает в JSON. ФИО и телефон не отправляются."""
+    client = get_client(API_KEY)
+    parts = [case_context(patient, complaint), "ЗАКЛЮЧЕНИЕ ИИ:\n" + (analysis or "")]
+    if (doctor_note or "").strip():
+        parts.append("ЗАКЛЮЧЕНИЕ ВРАЧА (главнее заключения ИИ):\n" + doctor_note.strip())
+    parts.append("ПРАЙС-ЛИСТ КЛИНИКИ:\n" + plan.price_list_for_ai(services))
+    resp = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=["\n\n".join(parts)],
+        config=types.GenerateContentConfig(
+            system_instruction=plan.AI_PLAN_INSTRUCTION,
+            temperature=0.2,
+            response_mime_type="application/json",
+        ),
+    )
+    return plan.parse_ai_plan(_response_text(resp), services)
 
 
 # --- 7. CSS ---
@@ -2468,6 +2936,86 @@ def render_patient_telegram(p: dict) -> None:
                    "в течение 10–20 минут.")
 
 
+# --- План лечения: общие части для врача и кабинета пациента ---
+def plan_pdf_data(pl: dict, items: list[dict], patient: dict, doctor_name: str | None) -> bytes:
+    plan_d = {k: pl.get(k) for k in ("id", "title", "status", "discount", "note", "created")}
+    rows = [{k: i.get(k) for k in ("phase", "tooth", "name", "qty", "price", "discount",
+                                   "done", "paid")} for i in items]
+    pat = {k: patient.get(k) for k in ("name", "birth_year", "phone")}
+    return cached_estimate_pdf(plan_d, rows, pat, doctor_name, get_clinic(), currency())
+
+
+def _log_plan_pdf(pid: int | None, name: str | None, plan_id: int) -> None:
+    if ss.get("doctor_id"):
+        log_action("plan_pdf", get_doctor(ss["doctor_id"]), pid, name, f"смета №{plan_id}")
+    else:
+        log_action("plan_pdf", None, pid, name, f"смета №{plan_id}, из кабинета пациента")
+
+
+def plan_pdf_button(pl: dict, items: list[dict], patient: dict, doctor_name: str | None,
+                    key: str) -> None:
+    st.download_button(
+        "📥 Скачать смету (PDF)",
+        data=plan_pdf_data(pl, items, patient, doctor_name),
+        file_name=f"Smeta_{safe_filename(patient.get('name') or '')}_{pl['id']}.pdf",
+        mime="application/pdf",
+        key=key,
+        on_click=_log_plan_pdf,
+        args=(patient.get("id"), patient.get("name"), pl["id"]),
+    )
+
+
+def render_plan_totals(items: list[dict], discount: int) -> None:
+    t = plan.plan_totals(items, discount)
+    # Не st.metric: длинные суммы в сумах там обрезаются «2 160 000 …»
+    cells = [("К оплате", t["total"], "#0e7490"), ("Выполнено на", t["done"], "inherit"),
+             ("Оплачено", t["paid"], "#15803d"), ("Осталось оплатить", t["remaining"], "#b45309")]
+    for col, (label, value, color) in zip(st.columns(4), cells):
+        col.markdown(
+            f'<div style="font-size:.85rem;opacity:.7">{label}</div>'
+            f'<div style="font-size:1.25rem;font-weight:700;color:{color};white-space:nowrap">'
+            f'{html.escape(money(value))}</div>',
+            unsafe_allow_html=True,
+        )
+    if t["count"]:
+        st.progress(t["count_done"] / t["count"],
+                    text=f"Выполнено услуг: {t['count_done']} из {t['count']}")
+    if t["discount"]:
+        st.caption(f"По прайсу {money(t['gross'])}, скидка {money(t['discount'])}.")
+
+
+def render_patient_plans(p: dict) -> None:
+    """Кабинет пациента: согласованные планы лечения со стоимостью (только просмотр)."""
+    plans = list_portal_plans(p["id"])
+    if not plans:
+        return
+    st.subheader("💰 Мой план лечения и стоимость")
+    for n, pl in enumerate(plans):
+        items = list_plan_items(pl["id"])
+        status = plan.STATUSES.get(pl["status"], "")
+        with st.expander(f"{pl['title']} · {status}", expanded=(n == 0)):
+            render_plan_totals(items, pl["discount"])
+            for ph, title in plan.PHASES.items():
+                ph_items = [i for i in items if plan.to_int(i["phase"], 2) == ph]
+                if not ph_items:
+                    continue
+                st.markdown(f"**{title}**")
+                st.dataframe(
+                    pd.DataFrame([{
+                        "Зуб": i["tooth"] or "—", "Услуга": i["name"],
+                        "Кол-во": plan.to_int(i["qty"], 1), "Сумма": money(plan.item_sum(i)),
+                        "Выполнено": "✅" if i["done"] else "",
+                        "Оплачено": "💵" if i["paid"] else "",
+                    } for i in ph_items]),
+                    hide_index=True, width="stretch",
+                )
+            if (pl["note"] or "").strip():
+                st.info(f"🩺 Комментарий врача: {pl['note']}")
+            st.caption("Смета предварительная: если при лечении что-то изменится, врач "
+                       "скажет заранее.")
+            plan_pdf_button(pl, items, p, p["doctor"], f"p_plan_pdf_{pl['id']}")
+
+
 def patient_portal(p: dict) -> None:
     """Кабинет пациента: свои данные, заключения и запись на прием."""
     with st.sidebar:
@@ -2493,6 +3041,8 @@ def patient_portal(p: dict) -> None:
         st.markdown(formula_html(formula), unsafe_allow_html=True)
         used = [k for k in TOOTH_STATUSES if k in formula.values()]
         st.caption("Обозначения: " + ", ".join(f"**{k}** {TOOTH_STATUSES[k]}" for k in used))
+
+    render_patient_plans(p)
 
     st.subheader("📋 Мои заключения")
     st.info("У каждого визита два заключения. «🩺 Заключение врача» написал ваш врач. "
@@ -2584,6 +3134,7 @@ PAGE_APPTS = "📅 Записи на прием"
 PAGE_DOCTORS = "👥 Врачи"
 PAGE_CLINIC = "🏥 Клиника и PDF"
 PAGE_BACKUP = "🛡 Копии и журнал"
+PAGE_PRICES = "💰 Прайс-лист"
 NEW_PATIENT = 0          # пункт «Новый пациент» в списке выбора
 
 
@@ -2625,7 +3176,7 @@ def missing_new_patient_fields(name: str, phone: str, year: int | None) -> list[
 with st.sidebar:
     st.image("https://cdn-icons-png.flaticon.com/512/3467/3467830.png", width=80)
     st.title("StomaAI PRO")
-    pages = [PAGE_NEW, PAGE_PATIENTS, PAGE_APPTS] + ([PAGE_DOCTORS, PAGE_CLINIC, PAGE_BACKUP] if me["is_admin"] else [])
+    pages = [PAGE_NEW, PAGE_PATIENTS, PAGE_APPTS] + ([PAGE_DOCTORS, PAGE_PRICES, PAGE_CLINIC, PAGE_BACKUP] if me["is_admin"] else [])
     page = st.radio("Раздел", pages, key="nav")
     if me["is_admin"]:
         n_pending = pending_doctors_count()
@@ -2861,6 +3412,449 @@ def render_card_telegram(pid: int, p: dict) -> None:
             st.rerun()
 
 
+# --- 11a. ПЛАН ЛЕЧЕНИЯ И СМЕТА ---
+CUSTOM_SERVICE = 0           # пункт «Своя услуга» в списке услуг
+ALL_TEETH = UPPER_TEETH + LOWER_TEETH
+
+
+def tooth_label(t: int, formula: dict[str, str]) -> str:
+    code = formula.get(str(t))
+    return f"{t} · {code} ({TOOTH_STATUSES.get(code, '')})" if code else str(t)
+
+
+def service_label(s: dict) -> str:
+    unit = " за зуб" if s["per_tooth"] else ""
+    cat = f"{s['category']}: " if s["category"] else ""
+    return f"{cat}{s['name']} — {money(s['price'])}{unit}"
+
+
+def items_table_df(items: list[dict]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [{"id": i["id"], "Фаза": plan.PHASE_ROMAN.get(plan.to_int(i["phase"], 2), "II"),
+          "Зуб": i["tooth"] or "", "Услуга": i["name"], "Кол-во": plan.to_int(i["qty"], 1),
+          "Цена": int(i["price"]), "Скидка %": plan.to_int(i["discount"]),
+          "Сумма": money(plan.item_sum(i)), "Выполнено": i["done"], "Оплачено": i["paid"],
+          "Комментарий": i["note"] or ""} for i in items],
+        columns=["id", "Фаза", "Зуб", "Услуга", "Кол-во", "Цена", "Скидка %", "Сумма",
+                 "Выполнено", "Оплачено", "Комментарий"],
+    )
+
+
+def table_row_item(row: dict) -> dict:
+    teeth, bad = plan.parse_teeth(row.get("Зуб"))
+    note = row.get("Комментарий")
+    name = row.get("Услуга")
+    return {
+        "phase": plan.ROMAN_PHASE.get(row.get("Фаза") or "", 2),
+        # неверный номер зуба оставляем как есть, чтобы check_item его показал
+        "tooth": plan.teeth_text(teeth) if not bad else str(row.get("Зуб") or ""),
+        "name": (name if isinstance(name, str) else "").strip()[:200],
+        "qty": plan.to_int(row.get("Кол-во"), 1),
+        "price": plan.to_int(row.get("Цена")),
+        "discount": plan.to_int(row.get("Скидка %")),
+        "note": (note if isinstance(note, str) else "").strip()[:300],
+        "done": plan.to_bool(row.get("Выполнено")),
+        "paid": plan.to_bool(row.get("Оплачено")),
+    }
+
+
+ITEM_COMPARE = ("phase", "tooth", "name", "qty", "price", "discount", "note", "done", "paid")
+
+
+def render_plan_editor(pl: dict, p: dict) -> None:
+    pid, plan_id = p["id"], pl["id"]
+    items = list_plan_items(plan_id)
+    formula = parse_formula(p["dental_formula"])
+    flash = ss.pop(f"plan_flash_{plan_id}", None)
+    if flash:
+        st.success(flash)
+
+    render_plan_totals(items, pl["discount"])
+    _, portal_on = get_portal_status(pid, DID)
+    if pl["status"] in plan.PATIENT_VISIBLE:
+        st.caption("👁 Пациент видит этот план и смету в своем кабинете."
+                   if portal_on else
+                   "👁 План согласован, но кабинет пациента закрыт: пациент увидит план, "
+                   "когда вы откроете ему кабинет (блок «🔑 Кабинет пациента» ниже).")
+    else:
+        st.caption("🙈 Пациент этот план не видит. Чтобы показать, поставьте статус "
+                   "«Согласован» в настройках плана.")
+
+    with st.expander("⚙️ Название, статус, общая скидка, комментарий"):
+        with st.form(f"plan_set_{plan_id}"):
+            title = st.text_input("Название плана", pl["title"], max_chars=100)
+            c1, c2 = st.columns(2)
+            with c1:
+                codes = list(plan.STATUSES)
+                status = st.selectbox("Статус", codes, index=codes.index(pl["status"])
+                                      if pl["status"] in codes else 0,
+                                      format_func=lambda k: plan.STATUSES[k])
+            with c2:
+                discount = st.number_input("Общая скидка на весь план, %", 0, 100,
+                                           plan.to_int(pl["discount"]), step=1)
+            note = st.text_area("Комментарий для пациента (виден в кабинете и в смете)",
+                                pl["note"] or "", max_chars=1000, height=80)
+            if st.form_submit_button("💾 Сохранить"):
+                if not title.strip():
+                    st.warning("Название не может быть пустым")
+                else:
+                    update_plan(plan_id, DID, title.strip(), status, int(discount), note.strip())
+                    if status != pl["status"]:
+                        audit("plan_status", pid, p["name"],
+                              f"план №{plan_id}: {plan.STATUSES[status]}")
+                    else:
+                        audit("plan_edit", pid, p["name"], f"план №{plan_id}: настройки, "
+                              f"скидка {int(discount)}%")
+                    st.rerun()
+
+    st.markdown("**➕ Добавить услугу в план**")
+    services = list_services(active_only=True)
+    by_id = {s["id"]: s for s in services}
+    with st.form(f"plan_add_{plan_id}", clear_on_submit=True):
+        c1, c2 = st.columns([0.35, 0.65])
+        with c1:
+            phase = st.selectbox("Фаза", list(plan.PHASES), index=1,
+                                 format_func=lambda k: plan.PHASES[k])
+        with c2:
+            svc = st.selectbox("Услуга из прайс-листа", list(by_id) + [CUSTOM_SERVICE],
+                               format_func=lambda k: service_label(by_id[k]) if k in by_id
+                               else "✍️ Своя услуга (нет в прайс-листе)")
+        teeth = st.multiselect("Зубы по FDI (можно несколько; для услуги «за зуб» будет "
+                               "строка на каждый зуб)", ALL_TEETH,
+                               format_func=lambda t: tooth_label(t, formula))
+        c1, c2, c3, c4 = st.columns([0.15, 0.15, 0.45, 0.25])
+        with c1:
+            qty = st.number_input("Кол-во", 1, plan.MAX_QTY, 1, step=1)
+        with c2:
+            disc = st.number_input("Скидка, %", 0, 100, 0, step=1)
+        with c3:
+            custom_name = st.text_input("Своя услуга: название", max_chars=200)
+        with c4:
+            custom_price = st.number_input(f"Своя услуга: цена, {currency()}", 0,
+                                           plan.MAX_PRICE, 0, step=10_000)
+        if st.form_submit_button("Добавить"):
+            if svc == CUSTOM_SERVICE:
+                service = {"id": None, "name": custom_name.strip(), "price": int(custom_price),
+                           "per_tooth": False}
+            else:
+                service = by_id[svc]
+            if not service["name"]:
+                st.warning("Для своей услуги напишите название.")
+            else:
+                rows = plan.expand_service(phase, service, list(teeth), int(qty), int(disc))
+                save_plan_items(plan_id, DID, rows, [], [])
+                where = f", зубы {plan.teeth_text(list(teeth))}" if teeth else ""
+                audit("plan_edit", pid, p["name"],
+                      f"план №{plan_id}: добавлено «{service['name']}»{where}")
+                ss[f"plan_ver_{plan_id}"] = ss.get(f"plan_ver_{plan_id}", 0) + 1
+                st.rerun()
+
+    st.markdown("**🧾 Услуги плана**")
+    if not items:
+        st.caption("Пока пусто. Добавьте услуги формой выше.")
+    else:
+        st.caption("Можно менять прямо в таблице: фазу, зуб, количество, цену, скидку. "
+                   "Галочки «Выполнено» и «Оплачено» отмечайте по ходу лечения. Чтобы удалить "
+                   "строку, выделите ее слева и нажмите 🗑 над таблицей. Потом нажмите "
+                   "«Сохранить таблицу». Суммы пересчитаются после сохранения.")
+        ver = ss.get(f"plan_ver_{plan_id}", 0)
+        edited = st.data_editor(
+            items_table_df(items),
+            key=f"plan_tbl_{plan_id}_{ver}",
+            num_rows="dynamic",
+            hide_index=True,
+            width="stretch",
+            # галочки сразу после услуги, чтобы они были видны без прокрутки вправо
+            column_order=["Фаза", "Зуб", "Услуга", "Выполнено", "Оплачено", "Кол-во", "Цена",
+                          "Скидка %", "Сумма", "Комментарий"],
+            column_config={
+                "id": None,
+                "Фаза": st.column_config.SelectboxColumn(
+                    options=list(plan.ROMAN_PHASE), required=True, width="small",
+                    help="I боль/воспаление · II санация · III реконструкция · IV профилактика"),
+                "Зуб": st.column_config.TextColumn(width="small", help="FDI, например 36 или 36, 37"),
+                "Услуга": st.column_config.TextColumn(width="medium", required=True),
+                "Кол-во": st.column_config.NumberColumn(min_value=1, max_value=plan.MAX_QTY,
+                                                        step=1, width="small"),
+                "Цена": st.column_config.NumberColumn(min_value=0, max_value=plan.MAX_PRICE,
+                                                      step=1000, format="localized",
+                                                      help=f"за единицу, {currency()}"),
+                "Скидка %": st.column_config.NumberColumn(min_value=0, max_value=100, step=1,
+                                                          width="small"),
+                "Сумма": st.column_config.TextColumn(disabled=True),
+                "Выполнено": st.column_config.CheckboxColumn(),
+                "Оплачено": st.column_config.CheckboxColumn(),
+                "Комментарий": st.column_config.TextColumn(),
+            },
+        )
+        if st.button("💾 Сохранить таблицу", key=f"plan_save_{plan_id}_{ver}", type="primary"):
+            save_plan_table(plan_id, pid, p["name"], items, edited.to_dict("records"))
+
+    plan_pdf_button(pl, items, p, me["full_name"], f"plan_pdf_{plan_id}")
+
+    with st.expander("🗑 Удалить план"):
+        sure = st.checkbox("Да, удалить этот план и все его строки", key=f"plan_del_chk_{plan_id}")
+        if sure and st.button("Удалить план безвозвратно", key=f"plan_del_{plan_id}"):
+            delete_plan(plan_id, DID)
+            audit("plan_delete", pid, p["name"], f"план №{plan_id} «{pl['title']}»")
+            ss.pop(f"plan_sel_{pid}", None)
+            st.rerun()
+
+
+def save_plan_table(plan_id: int, pid: int, pname: str, items: list[dict],
+                    records: list[dict]) -> None:
+    """Сравнивает таблицу с базой и сохраняет только изменения."""
+    old = {i["id"]: i for i in items}
+    added, updated, errors = [], [], []
+    seen: set[int] = set()
+    for n, row in enumerate(records, 1):
+        iid = plan.to_int(row.get("id"), 0)
+        item = table_row_item(row)
+        if iid in old:
+            seen.add(iid)
+            prev = old[iid]
+            prev_norm = {k: prev.get(k) for k in ITEM_COMPARE}
+            prev_norm["phase"] = plan.to_int(prev["phase"], 2)
+            prev_norm["tooth"] = prev["tooth"] or ""
+            prev_norm["note"] = prev["note"] or ""
+            prev_norm["qty"] = plan.to_int(prev["qty"], 1)
+            prev_norm["discount"] = plan.to_int(prev["discount"])
+            if all(item[k] == prev_norm[k] for k in ITEM_COMPARE):
+                continue
+            item["id"] = iid
+            updated.append(item)
+        else:
+            if not item["name"] and not row.get("Зуб") and not plan.to_int(row.get("Цена")):
+                continue  # пустая строка, которую случайно добавили
+            added.append(item)
+        errs = plan.check_item(item)
+        if errs:
+            errors.append(f"строка {n} ({item['name'] or 'без названия'}): " + "; ".join(errs))
+    deleted = [iid for iid in old if iid not in seen]
+    if errors:
+        st.error("Не сохранено, исправьте:\n\n" + "\n".join(f"- {e}" for e in errors))
+        return
+    if not (added or updated or deleted):
+        st.info("Изменений нет.")
+        return
+    save_plan_items(plan_id, DID, added, updated, deleted)
+    newly_done = sum(1 for i in updated if i["done"] and not old[i["id"]]["done"])
+    newly_paid = [i for i in updated if i["paid"] and not old[i["id"]]["paid"]]
+    parts = []
+    if added:
+        parts.append(f"добавлено {len(added)}")
+    if updated:
+        parts.append(f"изменено {len(updated)}")
+    if deleted:
+        parts.append(f"удалено {len(deleted)}")
+    if newly_done:
+        parts.append(f"выполнено {newly_done}")
+    audit("plan_edit", pid, pname, f"план №{plan_id}: " + ", ".join(parts))
+    if newly_paid:
+        pl = get_plan(plan_id, DID)
+        paid_sum = plan.apply_plan_discount(sum(plan.item_sum(i) for i in newly_paid),
+                                            (pl or {}).get("discount") or 0)
+        audit("plan_paid", pid, pname,
+              f"план №{plan_id}: оплачено услуг {len(newly_paid)} на {money(paid_sum)}")
+    ss[f"plan_ver_{plan_id}"] = ss.get(f"plan_ver_{plan_id}", 0) + 1
+    ss[f"plan_flash_{plan_id}"] = "Сохранено: " + ", ".join(parts) + "."
+    st.rerun()
+
+
+def render_card_plans(pid: int, p: dict, visits: list[tuple]) -> None:
+    st.subheader("💰 План лечения и смета")
+    services = list_services(active_only=True)
+    plans = list_plans(pid, DID)
+    if not services:
+        st.info("Прайс-лист пуст. " + (
+            f"Заполните его в разделе «{PAGE_PRICES}» (там есть кнопка с примерным списком)."
+            if me["is_admin"] else
+            f"Попросите администратора заполнить раздел «{PAGE_PRICES}». "
+            "Пока можно добавлять свои услуги вручную."))
+
+    with st.expander("➕ Новый план лечения", expanded=not plans):
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Пустой план**")
+            with st.form(f"plan_new_{pid}", clear_on_submit=True):
+                title = st.text_input("Название",
+                                      value=f"План лечения от {datetime.now():%d.%m.%Y}",
+                                      max_chars=100)
+                if st.form_submit_button("Создать план"):
+                    new_id = create_plan(pid, DID, title.strip() or "План лечения")
+                    audit("plan_create", pid, p["name"], f"план №{new_id}")
+                    ss[f"_plan_open_{pid}"] = new_id
+                    st.rerun()
+        with c2:
+            st.markdown("**🤖 Черновик от ИИ**")
+            st.caption("ИИ прочитает заключение визита (и ваше, если есть) и подберет услуги "
+                       "из прайс-листа по фазам I–IV. Вы потом проверите и исправите. "
+                       "Пациент черновик не видит.")
+            if not visits:
+                st.caption("Сначала нужен визит с заключением ИИ.")
+            elif not services:
+                st.caption("Нужен прайс-лист.")
+            else:
+                by_v = {v[0]: v for v in visits}
+                vid = st.selectbox("По заключению визита", list(by_v),
+                                   format_func=lambda i: visit_title(by_v[i][1], by_v[i][2]),
+                                   key=f"plan_ai_visit_{pid}")
+                if st.button("🤖 Предложить черновик плана", key=f"plan_ai_{pid}"):
+                    _, v_date, v_complaint, v_analysis, v_note = by_v[vid]
+                    with st.spinner("ИИ составляет план..."):
+                        try:
+                            rows, missing = run_plan_draft(p, (v_complaint or "").strip(),
+                                                           v_analysis, v_note or "", services)
+                        except Exception as e:  # noqa: BLE001
+                            st.error(f"Ошибка ИИ: {e}")
+                            rows, missing = None, []
+                    if rows is not None:
+                        if not rows:
+                            st.warning("ИИ не подобрал услуг из прайс-листа. Составьте план "
+                                       "вручную." + (" Не хватает в прайсе: " + "; ".join(missing)
+                                                     if missing else ""))
+                        else:
+                            new_id = create_plan(pid, DID, f"Черновик ИИ от {datetime.now():%d.%m.%Y}",
+                                                 rows, visit_id=vid)
+                            audit("plan_ai", pid, p["name"],
+                                  f"план №{new_id} по визиту №{vid}, услуг: {len(rows)}")
+                            msg = (f"🤖 ИИ предложил услуг: {len(rows)}. Проверьте цены, зубы "
+                                   "и фазы, удалите лишнее.")
+                            if missing:
+                                msg += " Нет в прайс-листе: " + "; ".join(missing) + "."
+                            ss[f"plan_flash_{new_id}"] = msg
+                            ss[f"_plan_open_{pid}"] = new_id
+                            st.rerun()
+
+    if not plans:
+        return
+    by_id = {pl["id"]: pl for pl in plans}
+    key = f"plan_sel_{pid}"
+    if f"_plan_open_{pid}" in ss:
+        ss[key] = ss.pop(f"_plan_open_{pid}")
+    if ss.get(key) not in by_id:
+        ss[key] = plans[0]["id"]
+    sel = st.selectbox(
+        f"Планов у пациента: {len(plans)}", list(by_id), key=key,
+        format_func=lambda i: f"№{i} · {by_id[i]['title']} · "
+                              f"{plan.STATUSES.get(by_id[i]['status'], '').split(' (')[0]}",
+    )
+    with st.container(border=True):
+        render_plan_editor(by_id[sel], p)
+
+
+# --- 12d. ПРАЙС-ЛИСТ (только для администратора) ---
+def page_prices() -> None:
+    st.title("💰 Прайс-лист услуг")
+    st.caption("Из этого списка врачи собирают планы лечения и сметы. Цены целыми числами. "
+               "Если цену поменять, уже составленные планы не изменятся: в них остается "
+               "цена на день составления.")
+    flash = ss.pop("prices_flash", None)
+    if flash:
+        st.success(flash)
+
+    with st.form("currency_form"):
+        c1, c2 = st.columns([0.3, 0.7])
+        with c1:
+            cur = st.text_input("Валюта в сметах", currency(), max_chars=10)
+        with c2:
+            st.write("")
+            st.write("")
+            saved = st.form_submit_button("Сохранить валюту")
+        if saved:
+            save_clinic({"currency": cur.strip() or plan.DEFAULT_CURRENCY})
+            audit("price_list", details=f"валюта: {cur.strip() or plan.DEFAULT_CURRENCY}")
+            st.rerun()
+
+    services = list_services()
+    if not services:
+        st.info("Прайс-лист пока пуст. Можно начать с примерного списка частых услуг "
+                "и поменять цены на свои.")
+        if st.button("📋 Заполнить примерным списком", type="primary"):
+            save_price_list([{"category": c, "name": n, "price": pr, "per_tooth": pt}
+                             for c, n, pr, pt in plan.SAMPLE_PRICES], [], [])
+            audit("price_list", details=f"примерный список: {len(plan.SAMPLE_PRICES)} услуг")
+            ss["prices_flash"] = ("Добавлен примерный список. ⚠️ Цены условные: обязательно "
+                                  "поставьте цены вашей клиники и нажмите «Сохранить прайс».")
+            st.rerun()
+
+    st.caption("Меняйте прямо в таблице. Новая услуга: строка «+» внизу. Удалить: выделите "
+               "строку слева и нажмите 🗑. «За зуб»: цена считается за каждый зуб. "
+               "Снимите «Активна», чтобы услуга не предлагалась врачам, но осталась в списке.")
+    ver = ss.get("prices_ver", 0)
+    df = pd.DataFrame(
+        [{"id": s["id"], "Раздел": s["category"], "Услуга": s["name"], "Цена": s["price"],
+          "За зуб": s["per_tooth"], "Активна": s["active"]} for s in services],
+        columns=["id", "Раздел", "Услуга", "Цена", "За зуб", "Активна"],
+    )
+    edited = st.data_editor(
+        df, key=f"prices_{ver}", num_rows="dynamic", hide_index=True,
+        width="stretch",
+        column_config={
+            "id": None,
+            "Раздел": st.column_config.TextColumn(help="например: Терапия, Хирургия"),
+            "Услуга": st.column_config.TextColumn(width="large", required=True),
+            "Цена": st.column_config.NumberColumn(min_value=0, max_value=plan.MAX_PRICE,
+                                                  step=1000, format="localized",
+                                                  help=f"в валюте: {currency()}"),
+            "За зуб": st.column_config.CheckboxColumn(default=False),
+            "Активна": st.column_config.CheckboxColumn(default=True),
+        },
+    )
+    if st.button("💾 Сохранить прайс", type="primary", key=f"prices_save_{ver}"):
+        old = {s["id"]: s for s in services}
+        added, updated, errors, seen = [], [], [], set()
+        for n, row in enumerate(edited.to_dict("records"), 1):
+            name = row.get("Услуга")
+            cat = row.get("Раздел")
+            item = {
+                "category": (cat if isinstance(cat, str) else "").strip()[:60],
+                "name": (name if isinstance(name, str) else "").strip()[:200],
+                "price": plan.to_int(row.get("Цена")),
+                "per_tooth": plan.to_bool(row.get("За зуб")),
+                "active": plan.to_bool(row.get("Активна"), default=True),
+            }
+            sid = plan.to_int(row.get("id"), 0)
+            if sid in old:
+                seen.add(sid)
+                prev = old[sid]
+                if all(item[k] == prev[k] for k in item):
+                    continue
+                item["id"] = sid
+                updated.append(item)
+            elif not item["name"] and not item["price"]:
+                continue
+            else:
+                added.append(item)
+            if not item["name"]:
+                errors.append(f"строка {n}: нет названия услуги")
+            if not 0 <= item["price"] <= plan.MAX_PRICE:
+                errors.append(f"строка {n}: неверная цена")
+        deleted = [sid for sid in old if sid not in seen]
+        if errors:
+            st.error("Не сохранено, исправьте:\n\n" + "\n".join(f"- {e}" for e in errors))
+        elif not (added or updated or deleted):
+            st.info("Изменений нет.")
+        else:
+            save_price_list(added, updated, deleted)
+            summary = f"добавлено {len(added)}, изменено {len(updated)}, удалено {len(deleted)}"
+            audit("price_list", details=summary)
+            ss["prices_ver"] = ver + 1
+            ss["prices_flash"] = f"Прайс сохранен: {summary}."
+            st.rerun()
+
+    if services:
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter=";")
+        writer.writerow(["Раздел", "Услуга", f"Цена ({currency()})", "За зуб", "Активна"])
+        for s in services:
+            writer.writerow([s["category"], s["name"], s["price"],
+                             "да" if s["per_tooth"] else "", "да" if s["active"] else "нет"])
+        st.download_button("📥 Скачать прайс (CSV для Excel)",
+                           data=("﻿" + buf.getvalue()).encode("utf-8"),
+                           file_name="price_list.csv", mime="text/csv")
+
+
 def render_card(pid: int) -> None:
     p = get_patient(pid, DID)
     if not p:
@@ -2916,6 +3910,9 @@ def render_card(pid: int) -> None:
 
     st.divider()
     render_formula(pid, parse_formula(p["dental_formula"]))
+
+    st.divider()
+    render_card_plans(pid, p, visits)
 
     st.divider()
     st.subheader("📋 История визитов")
@@ -3639,7 +4636,8 @@ TABLE_TITLES = {
     "doctors": "врачи", "patient_cards": "карточки пациентов", "patients": "визиты",
     "visit_chat": "сообщения чата с ИИ", "clinic_settings": "настройки клиники",
     "audit_log": "записи журнала", "doctor_schedule": "расписания врачей",
-    "appointments": "записи на прием",
+    "appointments": "записи на прием", "price_list": "услуги прайс-листа",
+    "treatment_plans": "планы лечения", "plan_items": "строки планов",
 }
 
 
@@ -3807,6 +4805,8 @@ elif page == PAGE_PATIENTS:
     page_patients()
 elif page == PAGE_DOCTORS and me["is_admin"]:
     page_doctors()
+elif page == PAGE_PRICES and me["is_admin"]:
+    page_prices()
 elif page == PAGE_CLINIC and me["is_admin"]:
     page_clinic()
 elif page == PAGE_BACKUP and me["is_admin"]:
