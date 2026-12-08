@@ -4,16 +4,18 @@
     pip install -r requirements.txt
     streamlit run app.py
 
-Ключ API и пароль хранятся в .streamlit/secrets.toml (см. secrets.toml.example)
-или в переменных окружения GEMINI_API_KEY / APP_PASSWORD.
+Ключ API и данные первого администратора хранятся в .streamlit/secrets.toml
+(см. secrets.toml.example) или в переменных окружения.
 """
 
+import hashlib
 import hmac
 import io
 import json
 import os
 import re
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -77,26 +79,6 @@ ULTRA_PROMPT = """
 ДОПОЛНИТЕЛЬНОЕ ПРАВИЛО ПО ЛЕКАРСТВАМ:
 При упоминании медикаментов всегда пиши: "⚠️ ВНИМАНИЕ: Данная схема медикаментозного лечения является ознакомительной. ПРИМЕНЕНИЕ ЛЮБЫХ ПРЕПАРАТОВ ВОЗМОЖНО ТОЛЬКО ПОСЛЕ ОЧНОЙ КОНСУЛЬТАЦИИ И НАЗНАЧЕНИЯ ВАШИМ ЛЕЧАЩИМ ВРАЧОМ."
 """
-
-
-# --- 3. АВТОРИЗАЦИЯ ---
-def check_password() -> bool:
-    """Простой вход по паролю из secrets. Если APP_PASSWORD не задан, пропускаем."""
-    expected = get_setting("APP_PASSWORD")
-    if not expected:
-        return True
-    if st.session_state.get("auth_ok"):
-        return True
-
-    st.title("🔐 StomaAI PRO")
-    pwd = st.text_input("Пароль", type="password")
-    if st.button("Войти"):
-        if hmac.compare_digest(pwd.encode(), expected.encode()):
-            st.session_state["auth_ok"] = True
-            st.rerun()
-        else:
-            st.error("Неверный пароль")
-    return False
 
 
 # --- 4. БАЗА ДАННЫХ ---
@@ -169,22 +151,42 @@ def init_db() -> None:
            )""",
         commit=True,
     )
+    # Учетные записи врачей. Пароль хранится только в виде хэша (PBKDF2).
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS doctors (
+               id {id_col},
+               username TEXT NOT NULL UNIQUE,
+               full_name TEXT NOT NULL,
+               password_hash TEXT NOT NULL,
+               is_admin INTEGER NOT NULL DEFAULT 0,
+               active INTEGER NOT NULL DEFAULT 1,
+               created TEXT NOT NULL
+           )""",
+        commit=True,
+    )
     if USE_PG:
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS complaint TEXT", commit=True)
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS patient_id BIGINT", commit=True)
+        _run("ALTER TABLE patient_cards ADD COLUMN IF NOT EXISTS doctor_id BIGINT", commit=True)
         # Закрываем таблицы от публичного REST API Supabase: без политик RLS
         # анонимный ключ ничего не прочитает. Само приложение входит как
         # владелец БД и видит все записи.
         _run("ALTER TABLE patients ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE patient_cards ENABLE ROW LEVEL SECURITY", commit=True)
+        _run("ALTER TABLE doctors ENABLE ROW LEVEL SECURITY", commit=True)
     else:
         cols = {row[1] for row in _run("PRAGMA table_info(patients)", fetch="all")}
         if "complaint" not in cols:
             _run("ALTER TABLE patients ADD COLUMN complaint TEXT", commit=True)
         if "patient_id" not in cols:
             _run("ALTER TABLE patients ADD COLUMN patient_id INTEGER", commit=True)
+        card_cols = {row[1] for row in _run("PRAGMA table_info(patient_cards)", fetch="all")}
+        if "doctor_id" not in card_cols:
+            _run("ALTER TABLE patient_cards ADD COLUMN doctor_id INTEGER", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_visits_patient ON patients (patient_id)", commit=True)
+    _run("CREATE INDEX IF NOT EXISTS idx_cards_doctor ON patient_cards (doctor_id)", commit=True)
     _migrate_old_records()
+    bootstrap_admin(reset=get_setting("ADMIN_RESET", "").strip().lower() in ("1", "true", "yes", "да"))
 
 
 def _migrate_old_records() -> None:
@@ -200,7 +202,8 @@ def _migrate_old_records() -> None:
         key = (name or "").strip().casefold()
         pid = by_name.get(key)
         if pid is None:
-            pid = create_patient((name or "").strip() or "Без имени")
+            # Врач назначается позже, в bootstrap_admin (карточки без врача → админу)
+            pid = create_patient(None, (name or "").strip() or "Без имени")
             by_name[key] = pid
         _run(
             "UPDATE patients SET patient_id = ? WHERE patient_id IS NULL AND name = ?",
@@ -217,44 +220,47 @@ def _now() -> str:
 PATIENT_FIELDS = ("id", "name", "birth_year", "phone", "anamnesis", "notes", "dental_formula")
 
 
-def create_patient(name: str, birth_year: int | None = None, phone: str = "",
+# Каждая функция получает did (id врача) и работает только с его пациентами.
+def create_patient(did: int | None, name: str, birth_year: int | None = None, phone: str = "",
                    anamnesis: str = "", notes: str = "") -> int:
     row = _run(
         "INSERT INTO patient_cards (name, birth_year, phone, anamnesis, notes, "
-        "dental_formula, created) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
-        (name, birth_year, phone, anamnesis, notes, "{}", _now()),
+        "dental_formula, created, doctor_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        (name, birth_year, phone, anamnesis, notes, "{}", _now(), did),
         fetch="one",
         commit=True,
     )
     return int(row[0])
 
 
-def update_patient(pid: int, name: str, birth_year: int | None, phone: str,
+def update_patient(pid: int, did: int, name: str, birth_year: int | None, phone: str,
                    anamnesis: str, notes: str) -> None:
     _run(
         "UPDATE patient_cards SET name = ?, birth_year = ?, phone = ?, anamnesis = ?, "
-        "notes = ? WHERE id = ?",
-        (name, birth_year, phone, anamnesis, notes, pid),
+        "notes = ? WHERE id = ? AND doctor_id = ?",
+        (name, birth_year, phone, anamnesis, notes, pid, did),
         commit=True,
     )
 
 
-def get_patient(pid: int) -> dict | None:
+def get_patient(pid: int, did: int) -> dict | None:
     row = _run(
-        f"SELECT {', '.join(PATIENT_FIELDS)} FROM patient_cards WHERE id = ?",
-        (pid,),
+        f"SELECT {', '.join(PATIENT_FIELDS)} FROM patient_cards WHERE id = ? AND doctor_id = ?",
+        (pid, did),
         fetch="one",
     )
     return dict(zip(PATIENT_FIELDS, row)) if row else None
 
 
-def list_patients() -> list[dict]:
-    """Все карточки с числом визитов, сначала те, у кого был недавний прием."""
+def list_patients(did: int) -> list[dict]:
+    """Карточки врача с числом визитов, сначала те, у кого был недавний прием."""
     rows = _run(
         """SELECT c.id, c.name, c.birth_year, c.phone, c.notes, c.anamnesis,
                   COUNT(v.id), MAX(v.date)
            FROM patient_cards c LEFT JOIN patients v ON v.patient_id = c.id
+           WHERE c.doctor_id = ?
            GROUP BY c.id, c.name, c.birth_year, c.phone, c.notes, c.anamnesis""",
+        (did,),
         fetch="all",
     )
     keys = ("id", "name", "birth_year", "phone", "notes", "anamnesis", "visits", "last_visit")
@@ -263,12 +269,12 @@ def list_patients() -> list[dict]:
     return result
 
 
-def search_patients(query: str) -> list[dict]:
+def search_patients(did: int, query: str) -> list[dict]:
     """Поиск по имени, телефону, заметкам, а также по тексту жалоб и заключений.
 
     Фильтруем в Python: SQLite не умеет переводить кириллицу в нижний регистр.
     """
-    patients = list_patients()
+    patients = list_patients(did)
     q = query.strip().casefold()
     if not q:
         return patients
@@ -284,16 +290,21 @@ def search_patients(query: str) -> list[dict]:
     in_visits = {
         pid
         for pid, complaint, analysis in _run(
-            "SELECT patient_id, complaint, analysis FROM patients", fetch="all"
+            "SELECT v.patient_id, v.complaint, v.analysis FROM patients v "
+            "JOIN patient_cards c ON c.id = v.patient_id WHERE c.doctor_id = ?",
+            (did,),
+            fetch="all",
         )
         if q in (complaint or "").casefold() or q in (analysis or "").casefold()
     }
     return [p for p in patients if p["id"] in in_visits or text_hit(p)]
 
 
-def delete_patient(pid: int) -> None:
+def delete_patient(pid: int, did: int) -> None:
+    if not get_patient(pid, did):
+        return
     _run("DELETE FROM patients WHERE patient_id = ?", (pid,), commit=True)
-    _run("DELETE FROM patient_cards WHERE id = ?", (pid,), commit=True)
+    _run("DELETE FROM patient_cards WHERE id = ? AND doctor_id = ?", (pid, did), commit=True)
 
 
 # Зубная формула (нумерация FDI), хранится в карточке как JSON {"16": "С"}
@@ -332,10 +343,10 @@ def formula_summary(formula: dict[str, str]) -> str:
     return "; ".join(parts)
 
 
-def save_formula(pid: int, formula: dict[str, str]) -> None:
+def save_formula(pid: int, did: int, formula: dict[str, str]) -> None:
     _run(
-        "UPDATE patient_cards SET dental_formula = ? WHERE id = ?",
-        (json.dumps(formula, ensure_ascii=False), pid),
+        "UPDATE patient_cards SET dental_formula = ? WHERE id = ? AND doctor_id = ?",
+        (json.dumps(formula, ensure_ascii=False), pid, did),
         commit=True,
     )
 
@@ -352,27 +363,150 @@ def save_visit(pid: int, name: str, complaint: str, analysis: str) -> int:
     return int(row[0])
 
 
-def list_visits(pid: int) -> list[tuple]:
+def list_visits(pid: int, did: int) -> list[tuple]:
     return _run(
-        "SELECT id, date, complaint, analysis FROM patients "
-        "WHERE patient_id = ? ORDER BY id DESC",
-        (pid,),
+        "SELECT v.id, v.date, v.complaint, v.analysis FROM patients v "
+        "JOIN patient_cards c ON c.id = v.patient_id "
+        "WHERE v.patient_id = ? AND c.doctor_id = ? ORDER BY v.id DESC",
+        (pid, did),
         fetch="all",
     )
 
 
-def get_record(rec_id: int) -> tuple | None:
+def get_record(rec_id: int, did: int) -> tuple | None:
     """(id, имя, дата, жалобы, заключение, id пациента); имя берется из карточки."""
     return _run(
-        "SELECT v.id, COALESCE(c.name, v.name), v.date, v.complaint, v.analysis, v.patient_id "
-        "FROM patients v LEFT JOIN patient_cards c ON c.id = v.patient_id WHERE v.id = ?",
-        (rec_id,),
+        "SELECT v.id, c.name, v.date, v.complaint, v.analysis, v.patient_id "
+        "FROM patients v JOIN patient_cards c ON c.id = v.patient_id "
+        "WHERE v.id = ? AND c.doctor_id = ?",
+        (rec_id, did),
         fetch="one",
     )
 
 
-def delete_record(rec_id: int) -> None:
-    _run("DELETE FROM patients WHERE id = ?", (rec_id,), commit=True)
+def delete_record(rec_id: int, did: int) -> None:
+    _run(
+        "DELETE FROM patients WHERE id = ? AND patient_id IN "
+        "(SELECT id FROM patient_cards WHERE doctor_id = ?)",
+        (rec_id, did),
+        commit=True,
+    )
+
+
+# Врачи
+PBKDF2_ITERATIONS = 260_000
+USERNAME_RE = re.compile(r"[a-z0-9._-]{3,32}")
+MIN_PASSWORD_LEN = 8
+DOCTOR_FIELDS = ("id", "username", "full_name", "is_admin", "active")
+
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, iters, salt_hex, hash_hex = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), int(iters))
+    except (ValueError, AttributeError):
+        return False
+    return hmac.compare_digest(dk.hex(), hash_hex)
+
+
+def normalize_username(username: str) -> str:
+    return username.strip().lower()
+
+
+def create_doctor(username: str, full_name: str, password: str, is_admin: bool = False) -> int:
+    row = _run(
+        "INSERT INTO doctors (username, full_name, password_hash, is_admin, active, created) "
+        "VALUES (?, ?, ?, ?, 1, ?) RETURNING id",
+        (normalize_username(username), full_name, hash_password(password),
+         1 if is_admin else 0, _now()),
+        fetch="one",
+        commit=True,
+    )
+    return int(row[0])
+
+
+def get_doctor(did: int) -> dict | None:
+    row = _run(f"SELECT {', '.join(DOCTOR_FIELDS)} FROM doctors WHERE id = ?", (did,), fetch="one")
+    return dict(zip(DOCTOR_FIELDS, row)) if row else None
+
+
+def authenticate(username: str, password: str) -> dict | None:
+    """Врач, если логин и пароль верны и учетная запись активна."""
+    row = _run(
+        f"SELECT {', '.join(DOCTOR_FIELDS)}, password_hash FROM doctors WHERE username = ?",
+        (normalize_username(username),),
+        fetch="one",
+    )
+    if not row:
+        # Считаем хэш и для несуществующего логина, чтобы по времени ответа
+        # нельзя было угадать, какие логины есть в системе.
+        hash_password(password)
+        return None
+    if not verify_password(password, row[-1]):
+        return None
+    doctor = dict(zip(DOCTOR_FIELDS, row[:-1]))
+    return doctor if doctor["active"] else None
+
+
+def list_doctors() -> list[dict]:
+    rows = _run(
+        """SELECT d.id, d.username, d.full_name, d.is_admin, d.active, d.created, COUNT(c.id)
+           FROM doctors d LEFT JOIN patient_cards c ON c.doctor_id = d.id
+           GROUP BY d.id, d.username, d.full_name, d.is_admin, d.active, d.created
+           ORDER BY d.id""",
+        fetch="all",
+    )
+    keys = DOCTOR_FIELDS + ("created", "patients")
+    return [dict(zip(keys, r)) for r in rows]
+
+
+def username_taken(username: str) -> bool:
+    return bool(_run("SELECT 1 FROM doctors WHERE username = ?",
+                     (normalize_username(username),), fetch="one"))
+
+
+def set_doctor_active(did: int, active: bool) -> None:
+    _run("UPDATE doctors SET active = ? WHERE id = ?", (1 if active else 0, did), commit=True)
+
+
+def set_doctor_password(did: int, password: str) -> None:
+    _run("UPDATE doctors SET password_hash = ? WHERE id = ?",
+         (hash_password(password), did), commit=True)
+
+
+def bootstrap_admin(reset: bool = False) -> bool:
+    """Создает первого администратора из Secrets и отдает ему пациентов без врача.
+
+    ADMIN_USERNAME (по умолчанию admin) и ADMIN_PASSWORD (если не задан, берется
+    старый APP_PASSWORD, чтобы после обновления можно было войти прежним паролем).
+    reset=True (ADMIN_RESET = "true") восстанавливает пароль и права админа.
+    Возвращает True, если в системе есть хотя бы один активный администратор.
+    """
+    username = normalize_username(get_setting("ADMIN_USERNAME") or "admin")
+    password = get_setting("ADMIN_PASSWORD") or get_setting("APP_PASSWORD")
+    admin = _run("SELECT id FROM doctors WHERE is_admin = 1 AND active = 1 ORDER BY id",
+                 fetch="one")
+    if password and (admin is None or reset):
+        row = _run("SELECT id FROM doctors WHERE username = ?", (username,), fetch="one")
+        if row:
+            _run("UPDATE doctors SET password_hash = ?, is_admin = 1, active = 1 WHERE id = ?",
+                 (hash_password(password), row[0]), commit=True)
+            admin_id = row[0]
+        else:
+            admin_id = create_doctor(username, "Администратор", password, is_admin=True)
+        admin = (admin_id,)
+    if admin is None:
+        return False
+    _run("UPDATE patient_cards SET doctor_id = ? WHERE doctor_id IS NULL", (admin[0],), commit=True)
+    return True
 
 
 # --- 5. PDF ---
@@ -574,10 +708,49 @@ def render_footer() -> None:
     )
 
 
+# --- 8. ВХОД ВРАЧА ---
+MAX_LOGIN_ATTEMPTS = 5
+LOCKOUT_SECONDS = 60
+
+
+def login_screen() -> None:
+    st.title("🔐 StomaAI PRO")
+    if not bootstrap_admin():
+        st.error(
+            "Нет ни одной учетной записи. Добавьте в Settings → Secrets строки "
+            "ADMIN_USERNAME и ADMIN_PASSWORD, затем обновите страницу."
+        )
+        return
+
+    locked_until = ss.get("login_locked_until", 0)
+    if time.time() < locked_until:
+        st.error(f"Слишком много неудачных попыток. Подождите "
+                 f"{int(locked_until - time.time()) + 1} сек.")
+        return
+
+    with st.form("login"):
+        username = st.text_input("Логин")
+        password = st.text_input("Пароль", type="password")
+        submitted = st.form_submit_button("Войти", type="primary")
+    if submitted:
+        doctor = authenticate(username, password)
+        if doctor:
+            ss.clear()
+            ss["doctor_id"] = doctor["id"]
+            st.rerun()
+        ss["login_fails"] = ss.get("login_fails", 0) + 1
+        if ss["login_fails"] >= MAX_LOGIN_ATTEMPTS:
+            ss["login_fails"] = 0
+            ss["login_locked_until"] = time.time() + LOCKOUT_SECONDS
+        st.error("Неверный логин или пароль, либо учетная запись отключена.")
+
+
+def logout() -> None:
+    ss.clear()
+
+
 # ======================= ПРИЛОЖЕНИЕ =======================
-if not check_password():
-    render_footer()
-    st.stop()
+ss = st.session_state
 
 try:
     init_db()
@@ -587,6 +760,15 @@ except Exception as e:  # noqa: BLE001
         f"в Settings → Secrets.\n\nПодробности: {type(e).__name__}"
     )
     st.stop()
+
+# Врача читаем из базы на каждом шаге: отключенный админом врач сразу выходит.
+me = get_doctor(ss["doctor_id"]) if ss.get("doctor_id") else None
+if not (me and me["active"]):
+    ss.pop("doctor_id", None)
+    login_screen()
+    render_footer()
+    st.stop()
+DID = me["id"]
 
 if not USE_PG:
     st.warning(
@@ -602,11 +784,11 @@ if not API_KEY:
     st.stop()
 
 
-# --- 8. НАВИГАЦИЯ ---
+# --- 9. НАВИГАЦИЯ ---
 PAGE_NEW = "🔬 Новый анализ"
 PAGE_PATIENTS = "🗂 Пациенты"
+PAGE_DOCTORS = "👥 Врачи"
 NEW_PATIENT = 0          # пункт «Новый пациент» в списке выбора
-ss = st.session_state
 
 
 def go_to_card(pid: int) -> None:
@@ -671,13 +853,33 @@ def pdf_button(rec: tuple, key: str, **kwargs) -> None:
 with st.sidebar:
     st.image("https://cdn-icons-png.flaticon.com/512/3467/3467830.png", width=80)
     st.title("StomaAI PRO")
-    page = st.radio("Раздел", [PAGE_NEW, PAGE_PATIENTS], key="nav")
+    pages = [PAGE_NEW, PAGE_PATIENTS] + ([PAGE_DOCTORS] if me["is_admin"] else [])
+    page = st.radio("Раздел", pages, key="nav")
     st.write("---")
+    st.caption(f"👤 {me['full_name']} ({me['username']})"
+               + (" · администратор" if me["is_admin"] else ""))
+    with st.expander("🔑 Сменить пароль"):
+        with st.form("change_pwd", clear_on_submit=True):
+            old_pwd = st.text_input("Текущий пароль", type="password")
+            new_pwd = st.text_input(f"Новый пароль (не короче {MIN_PASSWORD_LEN})",
+                                    type="password")
+            new_pwd2 = st.text_input("Новый пароль еще раз", type="password")
+            if st.form_submit_button("Сменить"):
+                if not authenticate(me["username"], old_pwd):
+                    st.error("Текущий пароль неверный")
+                elif len(new_pwd) < MIN_PASSWORD_LEN:
+                    st.error(f"Новый пароль короче {MIN_PASSWORD_LEN} символов")
+                elif new_pwd != new_pwd2:
+                    st.error("Пароли не совпадают")
+                else:
+                    set_doctor_password(DID, new_pwd)
+                    st.success("Пароль изменен")
+    st.button("🚪 Выйти", on_click=logout)
     if _find_fonts()[0] is None:
         st.caption("⚠️ Шрифт DejaVuSans не найден: кириллица в PDF будет заменена на «?».")
 
 
-# --- 9. НОВЫЙ АНАЛИЗ ---
+# --- 10. НОВЫЙ АНАЛИЗ ---
 def page_new_analysis() -> None:
     st.title("🔬 StomaAI PRO: Облачная Диагностика")
     st.caption(
@@ -685,7 +887,7 @@ def page_new_analysis() -> None:
         "персональные данные."
     )
 
-    patients = list_patients()
+    patients = list_patients(DID)
     by_id = {p["id"]: p for p in patients}
     options = [NEW_PATIENT] + list(by_id)
     if ss.get("an_patient") not in options:
@@ -696,7 +898,7 @@ def page_new_analysis() -> None:
         format_func=lambda i: "➕ Новый пациент" if i == NEW_PATIENT else patient_label(by_id[i]),
         key="an_patient",
     )
-    patient = get_patient(sel) if sel != NEW_PATIENT else None
+    patient = get_patient(sel, DID) if sel != NEW_PATIENT else None
     if patient:
         info = []
         if patient["birth_year"]:
@@ -744,7 +946,7 @@ def page_new_analysis() -> None:
                     text = run_analysis(ai_patient, clinical_desc.strip(), img)
                     if patient is None:
                         # Телефон сохраняется только в базе, в ИИ не уходит
-                        pid = create_patient(new_name.strip(), new_year, new_phone.strip())
+                        pid = create_patient(DID, new_name.strip(), new_year, new_phone.strip())
                         name = new_name.strip()
                     else:
                         pid, name = patient["id"], patient["name"]
@@ -759,7 +961,7 @@ def page_new_analysis() -> None:
     # Результат хранится в БД и session_state, поэтому не пропадает после
     # любого клика (rerun), и PDF можно скачать сразу.
     last_id = ss.get("last_record_id")
-    last = get_record(last_id) if last_id else None
+    last = get_record(last_id, DID) if last_id else None
     if last:
         st.divider()
         st.subheader(f"Заключение: {last[1]} ({last[2]})")
@@ -773,7 +975,7 @@ def page_new_analysis() -> None:
                           use_container_width=True, key="open_card_after")
 
 
-# --- 10. ПАЦИЕНТЫ ---
+# --- 11. ПАЦИЕНТЫ ---
 STATUS_COLORS = {
     "С": "#f8d7da", "Р": "#f5b7b1", "Pt": "#f1948a", "R": "#e6b0aa",
     "П": "#d6eaf8", "К": "#fcf3cf", "И": "#d5f5e3", "ИЗ": "#e8daef",
@@ -839,16 +1041,16 @@ def render_formula(pid: int, formula: dict[str, str]) -> None:
                         formula.pop(str(t), None)
                     else:
                         formula[str(t)] = status
-                save_formula(pid, formula)
+                save_formula(pid, DID, formula)
                 st.rerun()
 
 
 def render_card(pid: int) -> None:
-    p = get_patient(pid)
+    p = get_patient(pid, DID)
     if not p:
         st.info("Пациент не найден")
         return
-    visits = list_visits(pid)
+    visits = list_visits(pid, DID)
 
     st.header(f"🦷 {p['name']}")
     c1, c2, c3 = st.columns(3)
@@ -884,7 +1086,7 @@ def render_card(pid: int) -> None:
                 if not name.strip():
                     st.warning("Имя не может быть пустым")
                 else:
-                    update_patient(pid, name.strip(), year, phone.strip(),
+                    update_patient(pid, DID, name.strip(), year, phone.strip(),
                                    anamnesis.strip(), notes.strip())
                     st.rerun()
 
@@ -904,7 +1106,7 @@ def render_card(pid: int) -> None:
             st.write("")
             sure = st.checkbox("Удалить этот визит", key=f"del_chk_{v_id}")
             if sure and st.button("Удалить безвозвратно", key=f"del_{v_id}"):
-                delete_record(v_id)
+                delete_record(v_id, DID)
                 if ss.get("last_record_id") == v_id:
                     ss.pop("last_record_id")
                 st.rerun()
@@ -915,7 +1117,7 @@ def render_card(pid: int) -> None:
         sure = st.checkbox("Да, я понимаю", key=f"del_p_chk_{pid}")
         if sure and st.button("Удалить пациента безвозвратно", type="primary",
                               key=f"del_p_{pid}"):
-            delete_patient(pid)
+            delete_patient(pid, DID)
             ss.pop("card_patient", None)
             ss.pop("last_record_id", None)
             st.rerun()
@@ -948,12 +1150,12 @@ def page_patients() -> None:
                 if missing:
                     st.warning("Заполните: " + ", ".join(missing) + ".")
                 else:
-                    pid = create_patient(name.strip(), year, phone.strip(),
+                    pid = create_patient(DID, name.strip(), year, phone.strip(),
                                          anamnesis.strip(), notes.strip())
                     ss["_open_patient"] = pid
                     st.rerun()
 
-    found = search_patients(query)
+    found = search_patients(DID, query)
     if not found:
         st.info("Никого не нашли" if query.strip() else "Пациентов пока нет. Добавьте первого.")
         return
@@ -972,6 +1174,67 @@ def page_patients() -> None:
     render_card(sel)
 
 
+# --- 12. ВРАЧИ (только для администратора) ---
+def page_doctors() -> None:
+    st.title("👥 Врачи")
+    st.caption("Каждый врач входит под своим логином и видит только своих пациентов.")
+
+    with st.expander("➕ Добавить врача", expanded=False):
+        with st.form("new_doctor", clear_on_submit=True):
+            full_name = st.text_input("ФИО врача *", max_chars=80)
+            c1, c2 = st.columns(2)
+            with c1:
+                username = st.text_input("Логин * (латиница, цифры, . _ -)", max_chars=32)
+            with c2:
+                password = st.text_input(f"Временный пароль * (не короче {MIN_PASSWORD_LEN})",
+                                         type="password")
+            make_admin = st.checkbox("Сделать администратором (сможет добавлять врачей)")
+            if st.form_submit_button("Создать учетную запись"):
+                login = normalize_username(username)
+                if not full_name.strip():
+                    st.warning("Введите ФИО врача")
+                elif not USERNAME_RE.fullmatch(login):
+                    st.warning("Логин: от 3 до 32 символов, латинские буквы, цифры, точка, _ или -")
+                elif len(password) < MIN_PASSWORD_LEN:
+                    st.warning(f"Пароль короче {MIN_PASSWORD_LEN} символов")
+                elif username_taken(login):
+                    st.warning("Такой логин уже есть")
+                else:
+                    create_doctor(login, full_name.strip(), password, make_admin)
+                    st.success(f"Готово. Передайте врачу логин «{login}» и пароль, "
+                               "он сможет сменить пароль в боковой панели.")
+
+    st.subheader("Список врачей")
+    for d in list_doctors():
+        status = "✅ активен" if d["active"] else "⛔ отключен"
+        role = " · администратор" if d["is_admin"] else ""
+        is_me = d["id"] == DID
+        with st.expander(f"{d['full_name']} ({d['username']}) · {status}{role} · "
+                         f"пациентов: {d['patients']}" + (" · это вы" if is_me else "")):
+            if is_me:
+                st.write("Свой пароль меняйте в боковой панели.")
+                continue
+            c1, c2 = st.columns(2)
+            with c1:
+                if d["active"]:
+                    if st.button("Отключить доступ", key=f"off_{d['id']}"):
+                        set_doctor_active(d["id"], False)
+                        st.rerun()
+                    st.caption("Врач не сможет войти. Его пациенты сохранятся.")
+                elif st.button("Включить доступ", key=f"on_{d['id']}"):
+                    set_doctor_active(d["id"], True)
+                    st.rerun()
+            with c2:
+                with st.form(f"reset_{d['id']}", clear_on_submit=True):
+                    new_pwd = st.text_input("Новый пароль для врача", type="password")
+                    if st.form_submit_button("Задать пароль"):
+                        if len(new_pwd) < MIN_PASSWORD_LEN:
+                            st.warning(f"Пароль короче {MIN_PASSWORD_LEN} символов")
+                        else:
+                            set_doctor_password(d["id"], new_pwd)
+                            st.success("Пароль изменен")
+
+
 # Переходы, заказанные на прошлом шаге (менять ключ виджета можно только до его отрисовки)
 if "_select_patient" in ss:
     ss["an_patient"] = ss.pop("_select_patient")
@@ -981,8 +1244,10 @@ if "_open_patient" in ss:
 
 if page == PAGE_PATIENTS:
     page_patients()
+elif page == PAGE_DOCTORS and me["is_admin"]:
+    page_doctors()
 else:
     page_new_analysis()
 
-# --- 11. ФУТЕР ---
+# --- 13. ФУТЕР ---
 render_footer()
