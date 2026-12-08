@@ -641,8 +641,11 @@ def missing_new_patient_fields(name: str, phone: str, year: int | None) -> list[
     missing = []
     if not name.strip():
         missing.append("ФИО или инициалы")
-    if len(re.sub(r"\D", "", phone)) < 7:
-        missing.append("телефон (не меньше 7 цифр)")
+    digits = re.sub(r"\D", "", phone)
+    # Узбекистан: +998 и еще 9 цифр. Иностранный номер: хотя бы 7 цифр
+    uz_ok = digits.startswith("998") and len(digits) == 12
+    if not (uz_ok or (not digits.startswith("998") and len(digits) >= 7)):
+        missing.append("телефон полностью (например, +998 90 123 45 67)")
     if not year:
         missing.append("год рождения")
     return missing
@@ -713,7 +716,8 @@ def page_new_analysis() -> None:
                 new_name = st.text_input("ФИО или инициалы пациента *", max_chars=80)
             with c2:
                 new_phone = st.text_input("Телефон *", max_chars=30,
-                                          placeholder="+7 700 123 45 67")
+                                          value="+998 ",
+                                          placeholder="+998 90 123 45 67")
             with c3:
                 new_year = year_input("Год рождения *", None, "new_year_an")
         c1, c2 = st.columns([0.6, 0.4])
@@ -931,7 +935,8 @@ def page_patients() -> None:
                 name = st.text_input("ФИО или инициалы *", max_chars=80)
             with c2:
                 phone = st.text_input("Телефон *", max_chars=30,
-                                      placeholder="+7 700 123 45 67")
+                                      value="+998 ",
+                                      placeholder="+998 90 123 45 67")
             with c3:
                 year = year_input("Год рождения *", None, "new_year_card")
             anamnesis = st.text_area(
