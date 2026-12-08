@@ -537,9 +537,9 @@ def run_analysis(patient: dict | None, clinical_desc: str, img: Image.Image | No
 st.markdown(
     """
     <style>
-    /* Прячем меню и кнопку Deploy, но оставляем шапку: в ней кнопка
-       раскрытия сайдбара (стрелка) */
-    [data-testid="stToolbar"] {visibility: hidden;}
+    /* Прячем только меню и кнопку Deploy. Весь stToolbar прятать нельзя:
+       в новых версиях Streamlit в нем же кнопка раскрытия сайдбара */
+    [data-testid="stMainMenu"], [data-testid="stAppDeployButton"] {display: none;}
     [data-testid="stDecoration"] {display: none;}
     header[data-testid="stHeader"] {background: transparent;}
     footer {visibility: hidden;}
