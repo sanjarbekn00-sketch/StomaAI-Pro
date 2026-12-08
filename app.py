@@ -174,6 +174,17 @@ def init_db() -> None:
     # Настройки клиники для PDF-протокола: название, адрес, телефон, логотип
     _run("CREATE TABLE IF NOT EXISTS clinic_settings (key TEXT PRIMARY KEY, value TEXT)",
          commit=True)
+    # Чат врача с ИИ по визиту: вопросы врача (role=user) и ответы ИИ (role=model)
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS visit_chat (
+               id {id_col},
+               visit_id BIGINT NOT NULL,
+               role TEXT NOT NULL,
+               text TEXT NOT NULL,
+               created TEXT NOT NULL
+           )""",
+        commit=True,
+    )
     if USE_PG:
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS complaint TEXT", commit=True)
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS patient_id BIGINT", commit=True)
@@ -181,6 +192,7 @@ def init_db() -> None:
         for col, typ in PORTAL_COLUMNS:
             _run(f"ALTER TABLE patient_cards ADD COLUMN IF NOT EXISTS {col} {typ}", commit=True)
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS doctor_note TEXT", commit=True)
+        _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS image TEXT", commit=True)
         # Закрываем таблицы от публичного REST API Supabase: без политик RLS
         # анонимный ключ ничего не прочитает. Само приложение входит как
         # владелец БД и видит все записи.
@@ -188,6 +200,7 @@ def init_db() -> None:
         _run("ALTER TABLE patient_cards ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE doctors ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE clinic_settings ENABLE ROW LEVEL SECURITY", commit=True)
+        _run("ALTER TABLE visit_chat ENABLE ROW LEVEL SECURITY", commit=True)
     else:
         cols = {row[1] for row in _run("PRAGMA table_info(patients)", fetch="all")}
         if "complaint" not in cols:
@@ -202,8 +215,11 @@ def init_db() -> None:
                 _run(f"ALTER TABLE patient_cards ADD COLUMN {col} {typ}", commit=True)
         if "doctor_note" not in cols:
             _run("ALTER TABLE patients ADD COLUMN doctor_note TEXT", commit=True)
+        if "image" not in cols:
+            _run("ALTER TABLE patients ADD COLUMN image TEXT", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_visits_patient ON patients (patient_id)", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_cards_doctor ON patient_cards (doctor_id)", commit=True)
+    _run("CREATE INDEX IF NOT EXISTS idx_chat_visit ON visit_chat (visit_id)", commit=True)
     _migrate_old_records()
     bootstrap_admin(reset=get_setting("ADMIN_RESET", "").strip().lower() in ("1", "true", "yes", "да"))
 
@@ -322,6 +338,8 @@ def search_patients(did: int, query: str) -> list[dict]:
 def delete_patient(pid: int, did: int) -> None:
     if not get_patient(pid, did):
         return
+    _run("DELETE FROM visit_chat WHERE visit_id IN (SELECT id FROM patients WHERE patient_id = ?)",
+         (pid,), commit=True)
     _run("DELETE FROM patients WHERE patient_id = ?", (pid,), commit=True)
     _run("DELETE FROM patient_cards WHERE id = ? AND doctor_id = ?", (pid, did), commit=True)
 
@@ -371,11 +389,12 @@ def save_formula(pid: int, did: int, formula: dict[str, str]) -> None:
 
 
 # Приемы (анализы ИИ)
-def save_visit(pid: int, name: str, complaint: str, analysis: str) -> int:
+def save_visit(pid: int, name: str, complaint: str, analysis: str,
+               image_b64: str | None = None) -> int:
     row = _run(
-        "INSERT INTO patients (name, date, complaint, analysis, patient_id) "
-        "VALUES (?, ?, ?, ?, ?) RETURNING id",
-        (name, _now(), complaint, analysis, pid),
+        "INSERT INTO patients (name, date, complaint, analysis, patient_id, image) "
+        "VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+        (name, _now(), complaint, analysis, pid, image_b64),
         fetch="one",
         commit=True,
     )
@@ -403,6 +422,46 @@ def get_record(rec_id: int, did: int) -> tuple | None:
     )
 
 
+def get_visit_image(rec_id: int, did: int) -> Image.Image | None:
+    """Уменьшенная копия снимка визита (для чата с ИИ и просмотра)."""
+    row = _run(
+        "SELECT v.image FROM patients v JOIN patient_cards c ON c.id = v.patient_id "
+        "WHERE v.id = ? AND c.doctor_id = ?",
+        (rec_id, did),
+        fetch="one",
+    )
+    if not row or not row[0]:
+        return None
+    try:
+        return Image.open(io.BytesIO(base64.b64decode(row[0]))).convert("RGB")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def list_chat(rec_id: int, did: int) -> list[tuple[str, str]]:
+    """История чата по визиту: [(role, text)], role = user (врач) или model (ИИ)."""
+    return _run(
+        "SELECT m.role, m.text FROM visit_chat m "
+        "JOIN patients v ON v.id = m.visit_id JOIN patient_cards c ON c.id = v.patient_id "
+        "WHERE m.visit_id = ? AND c.doctor_id = ? ORDER BY m.id",
+        (rec_id, did),
+        fetch="all",
+    ) or []
+
+
+def add_chat_messages(rec_id: int, did: int, messages: list[tuple[str, str]]) -> None:
+    if not get_record(rec_id, did):
+        return
+    for role, text in messages:
+        _run("INSERT INTO visit_chat (visit_id, role, text, created) VALUES (?, ?, ?, ?)",
+             (rec_id, role, text, _now()), commit=True)
+
+
+def clear_chat(rec_id: int, did: int) -> None:
+    if get_record(rec_id, did):
+        _run("DELETE FROM visit_chat WHERE visit_id = ?", (rec_id,), commit=True)
+
+
 def save_doctor_note(rec_id: int, did: int, note: str) -> None:
     """Собственное заключение врача к визиту (отдельно от заключения ИИ)."""
     _run(
@@ -414,6 +473,9 @@ def save_doctor_note(rec_id: int, did: int, note: str) -> None:
 
 
 def delete_record(rec_id: int, did: int) -> None:
+    if not get_record(rec_id, did):
+        return
+    _run("DELETE FROM visit_chat WHERE visit_id = ?", (rec_id,), commit=True)
     _run(
         "DELETE FROM patients WHERE id = ? AND patient_id IN "
         "(SELECT id FROM patient_cards WHERE doctor_id = ?)",
@@ -1088,11 +1150,29 @@ def prepare_image(uploaded) -> Image.Image:
     return img
 
 
-def run_analysis(patient: dict | None, clinical_desc: str, img: Image.Image | None) -> str:
-    """patient: карточка (dict) или None. ФИО и телефон в ИИ не отправляются."""
-    client = get_client(API_KEY)
-    # Данные пациента передаются отдельной частью, а промпт идет как системная
-    # инструкция: так текст жалоб не может «переписать» правила модели.
+CHAT_IMAGE_SIDE = 1024         # px: копия снимка, которая хранится в базе для чата
+CHAT_MAX_QUESTION = 2000       # символов в одном вопросе
+CHAT_HISTORY_LIMIT = 20        # сколько последних сообщений чата отправлять в ИИ
+CHAT_INSTRUCTION = """
+РЕЖИМ УТОЧНЕНИЙ ПО СЛУЧАЮ:
+Выше в диалоге уже есть данные случая и твое заключение. Теперь лечащий врач задает
+уточняющие вопросы по этому же случаю. Отвечай коротко и по существу вопроса,
+не повторяй заключение целиком, опирайся на данные случая и снимок. Если данных
+для ответа не хватает, скажи, что нужно уточнить или дообследовать.
+"""
+
+
+def image_to_b64(img: Image.Image) -> str:
+    small = img.copy()
+    small.thumbnail((CHAT_IMAGE_SIDE, CHAT_IMAGE_SIDE))
+    buf = io.BytesIO()
+    small.save(buf, format="JPEG", quality=82)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def case_context(patient: dict | None, clinical_desc: str) -> str:
+    """Данные случая для ИИ. Только возраст, анамнез, формула и жалобы:
+    ФИО, телефон и заметки врача в ИИ не отправляются."""
     lines = []
     if patient and patient.get("birth_year"):
         lines.append(f"ВОЗРАСТ: {datetime.now().year - int(patient['birth_year'])} лет")
@@ -1102,8 +1182,25 @@ def run_analysis(patient: dict | None, clinical_desc: str, img: Image.Image | No
     if summary:
         lines.append(f"ЗУБНАЯ ФОРМУЛА (FDI): {summary}")
     lines.append(f"КЛИНИКА: {clinical_desc or '(описание не указано, анализ по снимку)'}")
-    user_text = "\n".join(lines)
-    contents: list = [user_text]
+    return "\n".join(lines)
+
+
+def _response_text(resp) -> str:
+    text = resp.text
+    if not text:
+        reason = ""
+        if resp.candidates:
+            reason = str(resp.candidates[0].finish_reason)
+        raise RuntimeError(f"Модель вернула пустой ответ {reason}".strip())
+    return text
+
+
+def run_analysis(patient: dict | None, clinical_desc: str, img: Image.Image | None) -> str:
+    """patient: карточка (dict) или None. ФИО и телефон в ИИ не отправляются."""
+    client = get_client(API_KEY)
+    # Данные пациента передаются отдельной частью, а промпт идет как системная
+    # инструкция: так текст жалоб не может «переписать» правила модели.
+    contents: list = [case_context(patient, clinical_desc)]
     if img is not None:
         contents.append(img)
 
@@ -1115,13 +1212,36 @@ def run_analysis(patient: dict | None, clinical_desc: str, img: Image.Image | No
             temperature=0.3,
         ),
     )
-    text = resp.text
-    if not text:
-        reason = ""
-        if resp.candidates:
-            reason = str(resp.candidates[0].finish_reason)
-        raise RuntimeError(f"Модель вернула пустой ответ {reason}".strip())
-    return text
+    return _response_text(resp)
+
+
+def run_chat(patient: dict | None, complaint: str, analysis: str, img: Image.Image | None,
+             history: list[tuple[str, str]], question: str) -> str:
+    """Уточняющий вопрос врача по визиту. Модель получает тот же системный промпт,
+    данные случая (без ФИО и телефона), снимок, свое заключение и историю чата."""
+    client = get_client(API_KEY)
+    first = [types.Part.from_text(text=case_context(patient, complaint))]
+    if img is not None:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        first.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
+    contents = [
+        types.Content(role="user", parts=first),
+        types.Content(role="model", parts=[types.Part.from_text(text=analysis)]),
+    ]
+    for role, text in history[-CHAT_HISTORY_LIMIT:]:
+        contents.append(types.Content(role="model" if role == "model" else "user",
+                                      parts=[types.Part.from_text(text=text)]))
+    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=question)]))
+    resp = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=ULTRA_PROMPT + CHAT_INSTRUCTION,
+            temperature=0.3,
+        ),
+    )
+    return _response_text(resp)
 
 
 # --- 7. CSS ---
@@ -1229,6 +1349,47 @@ def pdf_button(visit: tuple, patient: dict, doctor_name: str | None, key: str,
         key=key,
         **kwargs,
     )
+
+
+def render_case_chat(visit_id: int, patient: dict | None, complaint: str | None,
+                     analysis: str, key: str) -> None:
+    """Чат врача с ИИ по визиту. Виден только врачу, пациенту в кабинете не показывается."""
+    history = list_chat(visit_id, DID)
+    # Не expander: в карточке чат лежит внутри expander визита, а вложенные
+    # expander Streamlit не разрешает.
+    with st.container(border=True):
+        st.markdown("#### 💬 Уточнить у ИИ по этому случаю")
+        st.caption("ИИ помнит этот случай: возраст, анамнез, зубную формулу, жалобы, снимок "
+                   "и свое заключение. ФИО и телефон не отправляются. Чат видите только вы, "
+                   "пациент его не видит.")
+        for role, text in history:
+            with st.chat_message("assistant" if role == "model" else "user",
+                                 avatar="🤖" if role == "model" else "🩺"):
+                st.markdown(text)
+        with st.form(f"chat_{key}", clear_on_submit=True):
+            question = st.text_area(
+                "Ваш вопрос", height=80, max_chars=CHAT_MAX_QUESTION,
+                placeholder="например: а если у пациента аллергия на пенициллин?",
+            )
+            asked = st.form_submit_button("Спросить ✨")
+        if asked:
+            if not question.strip():
+                st.warning("Напишите вопрос.")
+            else:
+                with st.spinner("ИИ думает..."):
+                    try:
+                        answer = run_chat(patient, (complaint or "").strip(), analysis,
+                                          get_visit_image(visit_id, DID), history,
+                                          question.strip())
+                        add_chat_messages(visit_id, DID,
+                                          [("user", question.strip()), ("model", answer)])
+                        st.rerun()
+                    except Exception as e:  # noqa: BLE001
+                        st.error(f"Ошибка ИИ: {e}")
+        if history:
+            if st.button("🧹 Очистить чат", key=f"chat_clear_{key}"):
+                clear_chat(visit_id, DID)
+                st.rerun()
 
 
 def year_input(label: str, value: int | None, key: str) -> int | None:
@@ -1545,7 +1706,9 @@ def page_new_analysis() -> None:
                         name = new_name.strip()
                     else:
                         pid, name = patient["id"], patient["name"]
-                    ss["last_record_id"] = save_visit(pid, name, clinical_desc.strip(), text)
+                    ss["last_record_id"] = save_visit(
+                        pid, name, clinical_desc.strip(), text,
+                        image_to_b64(img) if img is not None else None)
                     ss["_select_patient"] = pid
                     st.rerun()
                 except Image.UnidentifiedImageError:
@@ -1571,6 +1734,7 @@ def page_new_analysis() -> None:
             if last[5]:
                 st.button("🗂 Карточка пациента", on_click=go_to_card, args=(last[5],),
                           use_container_width=True, key="open_card_after")
+        render_case_chat(last[0], get_patient(last[5], DID), last[3], last[4], f"new_{last[0]}")
 
 
 # --- 11. ПАЦИЕНТЫ ---
@@ -1697,6 +1861,7 @@ def render_card(pid: int) -> None:
                 st.markdown(v_analysis)
             pdf_button((v_id, v_date, v_complaint, v_analysis, v_note), p, me["full_name"],
                        f"dl_{v_id}")
+            render_case_chat(v_id, p, v_complaint, v_analysis, f"card_{v_id}")
             st.write("")
             sure = st.checkbox("Удалить этот визит", key=f"del_chk_{v_id}")
             if sure and st.button("Удалить безвозвратно", key=f"del_{v_id}"):
