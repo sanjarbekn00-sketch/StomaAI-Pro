@@ -1,0 +1,41 @@
+# Ежедневная резервная копия базы. Архив зашифрован паролем BACKUP_PASSWORD
+# и хранится 30 дней на вкладке Actions → «Резервная копия базы».
+# Заодно раз в день обращается к базе, и Supabase не усыпляет бесплатный проект.
+name: Резервная копия базы
+
+on:
+  schedule:
+    - cron: "0 22 * * *"   # 22:00 UTC = 03:00 по Ташкенту
+  workflow_dispatch: {}     # кнопка «Run workflow» для ручного запуска
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Установка
+        run: pip install --quiet "psycopg2-binary>=2.9" "pyzipper>=0.3.6"
+      - name: Копия базы
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          BACKUP_PASSWORD: ${{ secrets.BACKUP_PASSWORD }}
+        run: python scripts/auto_backup.py "StomaAI_backup_$(date -u +%Y-%m-%d).zip"
+      - name: Сохранить архив
+        if: hashFiles('StomaAI_backup_*.zip') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: StomaAI_backup_${{ github.run_number }}
+          path: StomaAI_backup_*.zip
+          retention-days: 30
+          compression-level: 0

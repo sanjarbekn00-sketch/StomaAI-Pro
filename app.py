@@ -9,6 +9,7 @@
 """
 
 import base64
+import csv
 import hashlib
 import hmac
 import io
@@ -26,6 +27,8 @@ from fpdf import FPDF
 from google import genai
 from google.genai import types
 from PIL import Image
+
+import backup_core
 
 # --- 0. НАСТРОЙКИ СТРАНИЦЫ (должно быть первым вызовом st.*) ---
 st.set_page_config(page_title="StomaAI PRO", page_icon="🦷", layout="wide")
@@ -185,6 +188,21 @@ def init_db() -> None:
            )""",
         commit=True,
     )
+    # Журнал действий: кто, когда и что сделал. Имена врача и пациента
+    # копируются в запись, чтобы журнал был понятен и после удаления карточки.
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS audit_log (
+               id {id_col},
+               created TEXT NOT NULL,
+               doctor_id BIGINT,
+               doctor_name TEXT,
+               action TEXT NOT NULL,
+               patient_id BIGINT,
+               patient_name TEXT,
+               details TEXT
+           )""",
+        commit=True,
+    )
     if USE_PG:
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS complaint TEXT", commit=True)
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS patient_id BIGINT", commit=True)
@@ -201,6 +219,7 @@ def init_db() -> None:
         _run("ALTER TABLE doctors ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE clinic_settings ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE visit_chat ENABLE ROW LEVEL SECURITY", commit=True)
+        _run("ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY", commit=True)
     else:
         cols = {row[1] for row in _run("PRAGMA table_info(patients)", fetch="all")}
         if "complaint" not in cols:
@@ -220,6 +239,7 @@ def init_db() -> None:
     _run("CREATE INDEX IF NOT EXISTS idx_visits_patient ON patients (patient_id)", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_cards_doctor ON patient_cards (doctor_id)", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_chat_visit ON visit_chat (visit_id)", commit=True)
+    _run("CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log (created)", commit=True)
     _migrate_old_records()
     bootstrap_admin(reset=get_setting("ADMIN_RESET", "").strip().lower() in ("1", "true", "yes", "да"))
 
@@ -249,6 +269,71 @@ def _migrate_old_records() -> None:
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+# Журнал действий. Запись в журнал никогда не должна ломать работу врача,
+# поэтому ошибки здесь тихо пропускаются.
+AUDIT_ACTIONS = {
+    "login": "🔓 Вход врача",
+    "login_failed": "⚠️ Неудачный вход",
+    "logout": "🚪 Выход",
+    "patient_login": "🙂 Вход пациента в кабинет",
+    "view_patient": "👁 Открыл карточку",
+    "create_patient": "➕ Создал пациента",
+    "edit_patient": "✏️ Изменил данные пациента",
+    "edit_formula": "🦷 Изменил зубную формулу",
+    "delete_patient": "🗑 Удалил пациента",
+    "new_analysis": "🔬 Новый анализ ИИ",
+    "doctor_note": "🩺 Заключение врача",
+    "delete_visit": "🗑 Удалил визит",
+    "ai_chat": "💬 Вопрос ИИ по визиту",
+    "pdf": "📄 Скачал PDF",
+    "portal_open": "🔑 Открыл кабинет пациенту",
+    "portal_close": "🔒 Закрыл кабинет пациента",
+    "doctor_create": "👤 Создал врача",
+    "doctor_on": "✅ Включил врача",
+    "doctor_off": "⛔ Отключил врача",
+    "doctor_password": "🔑 Сменил пароль врачу",
+    "own_password": "🔑 Сменил свой пароль",
+    "clinic": "🏥 Изменил данные клиники",
+    "backup": "💾 Скачал резервную копию",
+    "restore": "♻️ Восстановил базу из копии",
+    "audit_export": "📥 Скачал журнал",
+}
+AUDIT_SHOW_LIMIT = 2000      # сколько последних записей показывать в журнале
+
+
+def log_action(action: str, doctor: dict | None = None, patient_id: int | None = None,
+               patient_name: str | None = None, details: str = "") -> None:
+    try:
+        _run(
+            "INSERT INTO audit_log (created, doctor_id, doctor_name, action, patient_id, "
+            "patient_name, details) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+             doctor["id"] if doctor else None,
+             (f"{doctor['full_name']} ({doctor['username']})" if doctor else None),
+             action, patient_id, patient_name, (details or "")[:500]),
+            commit=True,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def list_audit(limit: int = AUDIT_SHOW_LIMIT) -> list[dict]:
+    rows = _run(
+        "SELECT id, created, doctor_id, doctor_name, action, patient_id, patient_name, details "
+        "FROM audit_log ORDER BY id DESC LIMIT ?",
+        (limit,),
+        fetch="all",
+    ) or []
+    keys = ("id", "created", "doctor_id", "doctor_name", "action", "patient_id",
+            "patient_name", "details")
+    return [dict(zip(keys, r)) for r in rows]
+
+
+def count_audit() -> int:
+    row = _run("SELECT COUNT(*) FROM audit_log", fetch="one")
+    return int(row[0]) if row else 0
 
 
 # Карточки пациентов
@@ -1347,8 +1432,18 @@ def pdf_button(visit: tuple, patient: dict, doctor_name: str | None, key: str,
         file_name=f"Protocol_{safe_filename(pat['name'] or '')}_{date[:10]}.pdf",
         mime="application/pdf",
         key=key,
+        on_click=_log_pdf,
+        args=(patient.get("id"), pat["name"], date),
         **kwargs,
     )
+
+
+def _log_pdf(pid: int | None, name: str | None, date: str) -> None:
+    """Колбэк кнопки PDF: врач или пациент из своего кабинета."""
+    if ss.get("doctor_id"):
+        log_action("pdf", get_doctor(ss["doctor_id"]), pid, name, f"визит {date}")
+    else:
+        log_action("pdf", None, pid, name, f"визит {date}, из кабинета пациента")
 
 
 def render_case_chat(visit_id: int, patient: dict | None, complaint: str | None,
@@ -1383,6 +1478,8 @@ def render_case_chat(visit_id: int, patient: dict | None, complaint: str | None,
                                           question.strip())
                         add_chat_messages(visit_id, DID,
                                           [("user", question.strip()), ("model", answer)])
+                        audit("ai_chat", (patient or {}).get("id"),
+                              (patient or {}).get("name"), f"визит №{visit_id}")
                         st.rerun()
                     except Exception as e:  # noqa: BLE001
                         st.error(f"Ошибка ИИ: {e}")
@@ -1407,6 +1504,9 @@ LOCKOUT_SECONDS = 60
 
 def login_screen() -> None:
     st.title("🔐 StomaAI PRO")
+    if ss.pop("_restored_msg", False):
+        st.success("База восстановлена из копии. Войдите заново: логины и пароли теперь "
+                   "такие, какими были на момент копии.")
     if not bootstrap_admin():
         st.error(
             "Нет ни одной учетной записи. Добавьте в Settings → Secrets строки "
@@ -1436,9 +1536,11 @@ def login_screen() -> None:
         if submitted:
             doctor = authenticate(username, password)
             if doctor:
+                log_action("login", doctor)
                 ss.clear()
                 ss["doctor_id"] = doctor["id"]
                 st.rerun()
+            log_action("login_failed", details=f"логин «{username.strip()[:40]}»")
             failed("Неверный логин или пароль, либо учетная запись отключена.")
     with tab_pat:
         st.caption("Введите данные так, как они записаны у вашего врача. "
@@ -1457,9 +1559,12 @@ def login_screen() -> None:
             else:
                 pid = authenticate_patient(phone, full_name, p_year)
                 if pid:
+                    log_action("patient_login", None, pid,
+                               (get_portal_patient(pid) or {}).get("name"))
                     ss.clear()
                     ss["patient_id"] = pid
                     st.rerun()
+                log_action("login_failed", details="кабинет пациента")
                 failed("Данные не совпали или кабинет закрыт. Проверьте телефон, имя и "
                        "фамилию" + (" и год рождения" if PATIENT_LOGIN_NEEDS_YEAR else "")
                        + " или обратитесь к врачу.")
@@ -1516,6 +1621,8 @@ def patient_portal(p: dict) -> None:
 
 
 def logout() -> None:
+    if ss.get("doctor_id"):
+        log_action("logout", get_doctor(ss["doctor_id"]))
     ss.clear()
 
 
@@ -1549,6 +1656,12 @@ if not (me and me["active"]):
     st.stop()
 DID = me["id"]
 
+
+def audit(action: str, pid: int | None = None, pname: str | None = None,
+          details: str = "") -> None:
+    """Запись в журнал от имени вошедшего врача."""
+    log_action(action, me, pid, pname, details)
+
 if not USE_PG:
     st.warning(
         "Архив хранится во временном файле и сотрется при перезапуске сервера. "
@@ -1568,6 +1681,7 @@ PAGE_NEW = "🔬 Новый анализ"
 PAGE_PATIENTS = "🗂 Пациенты"
 PAGE_DOCTORS = "👥 Врачи"
 PAGE_CLINIC = "🏥 Клиника и PDF"
+PAGE_BACKUP = "🛡 Копии и журнал"
 NEW_PATIENT = 0          # пункт «Новый пациент» в списке выбора
 
 
@@ -1609,7 +1723,7 @@ def missing_new_patient_fields(name: str, phone: str, year: int | None) -> list[
 with st.sidebar:
     st.image("https://cdn-icons-png.flaticon.com/512/3467/3467830.png", width=80)
     st.title("StomaAI PRO")
-    pages = [PAGE_NEW, PAGE_PATIENTS] + ([PAGE_DOCTORS, PAGE_CLINIC] if me["is_admin"] else [])
+    pages = [PAGE_NEW, PAGE_PATIENTS] + ([PAGE_DOCTORS, PAGE_CLINIC, PAGE_BACKUP] if me["is_admin"] else [])
     page = st.radio("Раздел", pages, key="nav")
     st.write("---")
     st.caption(f"👤 {me['full_name']} ({me['username']})"
@@ -1629,6 +1743,7 @@ with st.sidebar:
                     st.error("Пароли не совпадают")
                 else:
                     set_doctor_password(DID, new_pwd)
+                    audit("own_password")
                     st.success("Пароль изменен")
     st.button("🚪 Выйти", on_click=logout)
     if _find_fonts()[0] is None:
@@ -1704,11 +1819,13 @@ def page_new_analysis() -> None:
                         # Телефон сохраняется только в базе, в ИИ не уходит
                         pid = create_patient(DID, new_name.strip(), new_year, new_phone.strip())
                         name = new_name.strip()
+                        audit("create_patient", pid, name)
                     else:
                         pid, name = patient["id"], patient["name"]
                     ss["last_record_id"] = save_visit(
                         pid, name, clinical_desc.strip(), text,
                         image_to_b64(img) if img is not None else None)
+                    audit("new_analysis", pid, name, f"визит №{ss['last_record_id']}")
                     ss["_select_patient"] = pid
                     st.rerun()
                 except Image.UnidentifiedImageError:
@@ -1768,6 +1885,9 @@ def render_formula(pid: int, formula: dict[str, str]) -> None:
                     else:
                         formula[str(t)] = status
                 save_formula(pid, DID, formula)
+                audit("edit_formula", pid, (get_patient(pid, DID) or {}).get("name"),
+                      "зубы " + ", ".join(str(t) for t in teeth)
+                      + (": здоров" if status == clear else f": {status}"))
                 st.rerun()
 
 
@@ -1782,12 +1902,14 @@ def render_portal_access(pid: int, p: dict) -> None:
         if active:
             if st.button("Закрыть доступ", key=f"portal_off_{pid}"):
                 close_patient_portal(pid, DID)
+                audit("portal_close", pid, p["name"])
                 st.rerun()
         elif st.button("Открыть доступ", key=f"portal_on_{pid}", type="primary"):
             err = open_patient_portal(pid, DID)
             if err:
                 st.warning(err)
             else:
+                audit("portal_open", pid, p["name"])
                 st.rerun()
 
 
@@ -1797,6 +1919,10 @@ def render_card(pid: int) -> None:
         st.info("Пациент не найден")
         return
     visits = list_visits(pid, DID)
+    # Открытие карточки пишем один раз, а не при каждом клике внутри нее
+    if ss.get("_audit_viewed") != pid:
+        ss["_audit_viewed"] = pid
+        audit("view_patient", pid, p["name"])
 
     st.header(f"🦷 {p['name']}")
     c1, c2, c3 = st.columns(3)
@@ -1834,6 +1960,7 @@ def render_card(pid: int) -> None:
                 else:
                     update_patient(pid, DID, name.strip(), year, phone.strip(),
                                    anamnesis.strip(), notes.strip())
+                    audit("edit_patient", pid, name.strip())
                     st.rerun()
 
     st.divider()
@@ -1855,6 +1982,7 @@ def render_card(pid: int) -> None:
                 )
                 if st.form_submit_button("Сохранить заключение врача"):
                     save_doctor_note(v_id, DID, note.strip())
+                    audit("doctor_note", pid, p["name"], f"визит №{v_id} от {v_date}")
                     st.rerun()
             st.markdown(f"#### {AI_LABEL}")
             with st.container(border=True):
@@ -1866,6 +1994,7 @@ def render_card(pid: int) -> None:
             sure = st.checkbox("Удалить этот визит", key=f"del_chk_{v_id}")
             if sure and st.button("Удалить безвозвратно", key=f"del_{v_id}"):
                 delete_record(v_id, DID)
+                audit("delete_visit", pid, p["name"], f"визит №{v_id} от {v_date}")
                 if ss.get("last_record_id") == v_id:
                     ss.pop("last_record_id")
                 st.rerun()
@@ -1880,6 +2009,7 @@ def render_card(pid: int) -> None:
         if sure and st.button("Удалить пациента безвозвратно", type="primary",
                               key=f"del_p_{pid}"):
             delete_patient(pid, DID)
+            audit("delete_patient", pid, p["name"], f"визитов удалено: {len(visits)}")
             ss.pop("card_patient", None)
             ss.pop("last_record_id", None)
             st.rerun()
@@ -1914,6 +2044,7 @@ def page_patients() -> None:
                 else:
                     pid = create_patient(DID, name.strip(), year, phone.strip(),
                                          anamnesis.strip(), notes.strip())
+                    audit("create_patient", pid, name.strip())
                     ss["_open_patient"] = pid
                     st.rerun()
 
@@ -1963,6 +2094,8 @@ def page_doctors() -> None:
                     st.warning("Такой логин уже есть")
                 else:
                     create_doctor(login, full_name.strip(), password, make_admin)
+                    audit("doctor_create", details=f"{full_name.strip()} ({login})"
+                          + (", администратор" if make_admin else ""))
                     st.success(f"Готово. Передайте врачу логин «{login}» и пароль, "
                                "он сможет сменить пароль в боковой панели.")
 
@@ -1981,10 +2114,12 @@ def page_doctors() -> None:
                 if d["active"]:
                     if st.button("Отключить доступ", key=f"off_{d['id']}"):
                         set_doctor_active(d["id"], False)
+                        audit("doctor_off", details=f"{d['full_name']} ({d['username']})")
                         st.rerun()
                     st.caption("Врач не сможет войти. Его пациенты сохранятся.")
                 elif st.button("Включить доступ", key=f"on_{d['id']}"):
                     set_doctor_active(d["id"], True)
+                    audit("doctor_on", details=f"{d['full_name']} ({d['username']})")
                     st.rerun()
             with c2:
                 with st.form(f"reset_{d['id']}", clear_on_submit=True):
@@ -1994,6 +2129,7 @@ def page_doctors() -> None:
                             st.warning(f"Пароль короче {MIN_PASSWORD_LEN} символов")
                         else:
                             set_doctor_password(d["id"], new_pwd)
+                            audit("doctor_password", details=f"{d['full_name']} ({d['username']})")
                             st.success("Пароль изменен")
 
 
@@ -2048,6 +2184,7 @@ def page_clinic() -> None:
                         ok = False
             if ok:
                 save_clinic(values)
+                audit("clinic")
                 st.success("Сохранено. Новые PDF будут с этими данными.")
                 clinic = get_clinic()
 
@@ -2058,6 +2195,7 @@ def page_clinic() -> None:
         with c2:
             if st.button("Убрать логотип"):
                 save_clinic({"logo": ""})
+                audit("clinic", details="удалил логотип")
                 st.rerun()
 
     st.divider()
@@ -2068,6 +2206,166 @@ def page_clinic() -> None:
         data=cached_pdf(SAMPLE_VISIT, SAMPLE_PATIENT, me["full_name"], clinic),
         file_name="Protocol_example.pdf",
         mime="application/pdf",
+    )
+
+
+# --- 12c. РЕЗЕРВНЫЕ КОПИИ И ЖУРНАЛ (только для администратора) ---
+RESTORE_CONFIRM_WORD = "ВОССТАНОВИТЬ"
+TABLE_TITLES = {
+    "doctors": "врачи", "patient_cards": "карточки пациентов", "patients": "визиты",
+    "visit_chat": "сообщения чата с ИИ", "clinic_settings": "настройки клиники",
+    "audit_log": "записи журнала",
+}
+
+
+def counts_text(counts: dict) -> str:
+    return ", ".join(f"{TABLE_TITLES.get(t, t)}: {n}" for t, n in counts.items())
+
+
+def _log_backup_download(counts: dict) -> None:
+    audit("backup", details=counts_text(counts))
+
+
+def _log_audit_export(n: int) -> None:
+    audit("audit_export", details=f"записей: {n}")
+
+
+def page_backup() -> None:
+    st.title("🛡 Резервные копии и журнал")
+    tab_copy, tab_restore, tab_log = st.tabs(
+        ["💾 Скачать копию", "♻️ Восстановить", "📜 Журнал действий"])
+    with tab_copy:
+        backup_tab()
+    with tab_restore:
+        restore_tab()
+    with tab_log:
+        audit_tab()
+
+
+def backup_tab() -> None:
+    st.write("Копия содержит **всю базу**: врачей, пациентов, визиты со снимками, "
+             "заключения, чаты с ИИ, настройки клиники и журнал. Архив защищен паролем "
+             "(шифрование AES-256). Без пароля его не откроет никто, даже вы, поэтому "
+             "запишите пароль в надежном месте.")
+    st.info("Совет: скачивайте копию хотя бы раз в неделю и храните на флешке или в "
+            "личном облаке. Дополнительно можно включить ежедневную автокопию, "
+            "инструкция в README.")
+    with st.form("make_backup"):
+        pwd = st.text_input(f"Пароль для архива (не короче "
+                            f"{backup_core.MIN_BACKUP_PASSWORD} символов)", type="password")
+        pwd2 = st.text_input("Пароль еще раз", type="password")
+        make = st.form_submit_button("📦 Подготовить копию", type="primary")
+    if make:
+        if len(pwd) < backup_core.MIN_BACKUP_PASSWORD:
+            st.warning(f"Пароль короче {backup_core.MIN_BACKUP_PASSWORD} символов")
+        elif pwd != pwd2:
+            st.warning("Пароли не совпадают")
+        else:
+            with st.spinner("Собираю копию..."):
+                try:
+                    with closing(db_connect()) as conn:
+                        data, counts = backup_core.build_backup(
+                            conn, USE_PG, pwd, f"{me['full_name']} ({me['username']})")
+                    ss["_backup_file"] = (data, counts,
+                                          datetime.now().strftime("%Y-%m-%d_%H-%M"))
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"Не удалось собрать копию: {type(e).__name__}")
+    if ss.get("_backup_file"):
+        data, counts, stamp = ss["_backup_file"]
+        st.success(f"Копия готова ({len(data) / 1024 / 1024:.1f} МБ). "
+                   f"Внутри: {counts_text(counts)}.")
+        st.download_button(
+            "⬇️ Скачать копию", data=data, file_name=f"StomaAI_backup_{stamp}.zip",
+            mime="application/zip", type="primary",
+            on_click=_log_backup_download, args=(counts,),
+        )
+
+
+def restore_tab() -> None:
+    st.warning("Восстановление **заменит все текущие данные** данными из копии: "
+               "врачей, пациентов, визиты, чаты и настройки клиники. Всё, что добавили "
+               "после создания копии, пропадет. Журнал действий остается как есть. "
+               "Перед восстановлением скачайте свежую копию на первой вкладке.")
+    up = st.file_uploader("Файл копии (StomaAI_backup_....zip)", type=["zip"],
+                          key="restore_file")
+    r_pwd = st.text_input("Пароль от этой копии", type="password", key="restore_pwd")
+    if up and r_pwd:
+        try:
+            manifest, data = backup_core.read_backup(up.getvalue(), r_pwd)
+        except backup_core.BackupError as e:
+            st.error(str(e))
+            return
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Не удалось прочитать архив: {type(e).__name__}")
+            return
+        st.write(f"**Копия от** {manifest.get('created_utc', '?')} (UTC), "
+                 f"сделал: {manifest.get('created_by') or 'автокопия'}.")
+        st.write("**Внутри:** " + counts_text(
+            {t: len(v["rows"]) for t, v in data.items() if t != "audit_log"}) + ".")
+        word = st.text_input(f"Чтобы подтвердить, напишите слово {RESTORE_CONFIRM_WORD}",
+                             key="restore_word")
+        if st.button("♻️ Восстановить базу из копии", type="primary",
+                     disabled=word.strip().upper() != RESTORE_CONFIRM_WORD):
+            with st.spinner("Восстанавливаю..."):
+                try:
+                    with closing(db_connect()) as conn:
+                        restored = backup_core.restore_tables(conn, USE_PG, data)
+                except Exception as e:  # noqa: BLE001
+                    st.error("Восстановление не удалось, текущие данные не изменены. "
+                             f"Подробности: {type(e).__name__}")
+                    return
+            audit("restore", details=f"копия от {manifest.get('created_utc', '?')}; "
+                  + counts_text(restored))
+            get_clinic.clear()
+            # Учетные записи могли измениться: просим войти заново
+            ss.clear()
+            ss["_restored_msg"] = True
+            st.rerun()
+
+
+def audit_tab() -> None:
+    st.caption("Кто и когда входил, открывал, менял, удалял и скачивал данные. "
+               f"Показаны последние {AUDIT_SHOW_LIMIT} записей. Время сервера.")
+    rows = list_audit()
+    if not rows:
+        st.info("Журнал пока пуст.")
+        return
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        doctors = sorted({r["doctor_name"] or "—" for r in rows})
+        f_doc = st.multiselect("Врач", doctors, key="audit_doc")
+    with c2:
+        f_act = st.multiselect("Действие", list(AUDIT_ACTIONS),
+                               format_func=lambda a: AUDIT_ACTIONS[a], key="audit_act")
+    with c3:
+        f_text = st.text_input("Поиск: пациент или подробности", key="audit_text")
+    q = f_text.strip().casefold()
+    shown = [
+        r for r in rows
+        if (not f_doc or (r["doctor_name"] or "—") in f_doc)
+        and (not f_act or r["action"] in f_act)
+        and (not q or q in (r["patient_name"] or "").casefold()
+             or q in (r["details"] or "").casefold())
+    ]
+    table = [{
+        "Время": r["created"],
+        "Кто": r["doctor_name"] or ("пациент" if r["action"] in ("patient_login", "pdf")
+                                    else "—"),
+        "Действие": AUDIT_ACTIONS.get(r["action"], r["action"]),
+        "Пациент": r["patient_name"] or "",
+        "Подробности": r["details"] or "",
+    } for r in shown]
+    st.write(f"Записей: {len(table)} (всего в журнале: {count_audit()})")
+    st.dataframe(table, use_container_width=True, hide_index=True)
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(table[0]) if table else ["Время"])
+    writer.writeheader()
+    writer.writerows(table)
+    st.download_button(
+        "📥 Скачать журнал (CSV для Excel)",
+        data=("﻿" + buf.getvalue()).encode("utf-8"),
+        file_name=f"StomaAI_journal_{datetime.now():%Y-%m-%d}.csv",
+        mime="text/csv", on_click=_log_audit_export, args=(len(table),),
     )
 
 
@@ -2084,6 +2382,8 @@ elif page == PAGE_DOCTORS and me["is_admin"]:
     page_doctors()
 elif page == PAGE_CLINIC and me["is_admin"]:
     page_clinic()
+elif page == PAGE_BACKUP and me["is_admin"]:
+    page_backup()
 else:
     page_new_analysis()
 
