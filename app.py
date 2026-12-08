@@ -546,11 +546,15 @@ st.markdown(
 
     /* Отступ снизу, чтобы фиксированный футер не перекрывал контент */
     [data-testid="stMainBlockContainer"], .block-container {padding-bottom: 110px;}
+    /* То же для боковой панели: футер лежит поверх нее */
+    [data-testid="stSidebarContent"] {padding-bottom: 110px;}
 
     .footer-custom {
         position: fixed; left: 0; bottom: 0; width: 100%;
         background-color: var(--background-color, white); text-align: center;
-        padding: 8px; border-top: 1px solid rgba(128,128,128,.25); z-index: 100;
+        padding: 8px; border-top: 1px solid rgba(128,128,128,.25);
+        /* Выше боковой панели Streamlit, чтобы предупреждение было видно всегда */
+        z-index: 1000002;
     }
     </style>
     """,
@@ -562,7 +566,7 @@ def render_footer() -> None:
     st.markdown(
         """
         <div class="footer-custom">
-            <p style="color: red; font-weight: bold; margin: 0;">⚠️ ВНИМАНИЕ: Данная система является ознакомительной. ПРИМЕНЕНИЕ ЛЮБЫХ ПРЕПАРАТОВ ВОЗМОЖНО ТОЛЬКО ПОСЛЕ ОЧНОЙ КОНСУЛЬТАЦИИ ВРАЧА.</p>
+            <p style="color: red; font-weight: bold; margin: 0;">⚠️ ВНИМАНИЕ: Данная система является ознакомительной.<br>ПРИМЕНЕНИЕ ЛЮБЫХ ПРЕПАРАТОВ ВОЗМОЖНО ТОЛЬКО ПОСЛЕ ОЧНОЙ КОНСУЛЬТАЦИИ ВРАЧА.</p>
             <p style="color: #888; font-size: 11px; margin: 0;">Разработчик: <b>Ayaz Nussan</b> | StomaAI PRO 2026</p>
         </div>
         """,
