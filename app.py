@@ -636,6 +636,18 @@ def year_input(label: str, value: int | None, key: str) -> int | None:
     )
 
 
+def missing_new_patient_fields(name: str, phone: str, year: int | None) -> list[str]:
+    """Обязательные поля нового пациента: что не заполнено."""
+    missing = []
+    if not name.strip():
+        missing.append("ФИО или инициалы")
+    if len(re.sub(r"\D", "", phone)) < 7:
+        missing.append("телефон (не меньше 7 цифр)")
+    if not year:
+        missing.append("год рождения")
+    return missing
+
+
 def visit_title(date: str, complaint: str | None) -> str:
     first = (complaint or "").strip().splitlines()[0] if (complaint or "").strip() else "анализ снимка"
     return f"{date} · {first[:70]}{'…' if len(first) > 70 else ''}"
@@ -696,11 +708,14 @@ def page_new_analysis() -> None:
 
     with st.form("analysis_form", clear_on_submit=False):
         if patient is None:
-            c1, c2 = st.columns([0.6, 0.4])
+            c1, c2, c3 = st.columns([0.4, 0.3, 0.3])
             with c1:
-                new_name = st.text_input("ФИО или инициалы пациента", max_chars=80)
+                new_name = st.text_input("ФИО или инициалы пациента *", max_chars=80)
             with c2:
-                new_year = year_input("Год рождения (необязательно)", None, "new_year_an")
+                new_phone = st.text_input("Телефон *", max_chars=30,
+                                          placeholder="+7 700 123 45 67")
+            with c3:
+                new_year = year_input("Год рождения *", None, "new_year_an")
         c1, c2 = st.columns([0.6, 0.4])
         with c1:
             clinical_desc = st.text_area("Клиническая картина и жалобы", height=150)
@@ -709,8 +724,10 @@ def page_new_analysis() -> None:
         submitted = st.form_submit_button("Отправить на анализ ✨", use_container_width=True)
 
     if submitted:
-        if patient is None and not new_name.strip():
-            st.warning("Введите имя или инициалы нового пациента.")
+        missing = (missing_new_patient_fields(new_name, new_phone, new_year)
+                   if patient is None else [])
+        if missing:
+            st.warning("Заполните: " + ", ".join(missing) + ".")
         elif not (clinical_desc.strip() or up_file):
             st.warning("Введите описание или загрузите снимок.")
         elif up_file and up_file.size > MAX_UPLOAD_MB * 1024 * 1024:
@@ -722,7 +739,8 @@ def page_new_analysis() -> None:
                     ai_patient = patient or {"birth_year": new_year}
                     text = run_analysis(ai_patient, clinical_desc.strip(), img)
                     if patient is None:
-                        pid = create_patient(new_name.strip(), new_year)
+                        # Телефон сохраняется только в базе, в ИИ не уходит
+                        pid = create_patient(new_name.strip(), new_year, new_phone.strip())
                         name = new_name.strip()
                     else:
                         pid, name = patient["id"], patient["name"]
@@ -907,20 +925,23 @@ def page_patients() -> None:
     )
 
     with st.expander("➕ Добавить пациента"):
-        with st.form("new_patient", clear_on_submit=True):
-            name = st.text_input("ФИО или инициалы", max_chars=80)
-            c1, c2 = st.columns(2)
+        with st.form("new_patient"):
+            c1, c2, c3 = st.columns([0.4, 0.3, 0.3])
             with c1:
-                year = year_input("Год рождения", None, "new_year_card")
+                name = st.text_input("ФИО или инициалы *", max_chars=80)
             with c2:
-                phone = st.text_input("Телефон (необязательно)", max_chars=30)
+                phone = st.text_input("Телефон *", max_chars=30,
+                                      placeholder="+7 700 123 45 67")
+            with c3:
+                year = year_input("Год рождения *", None, "new_year_card")
             anamnesis = st.text_area(
                 "Анамнез: аллергии, болезни, препараты (передается в ИИ)"
             )
             notes = st.text_area("Заметки врача (в ИИ не передаются)")
             if st.form_submit_button("Создать карточку"):
-                if not name.strip():
-                    st.warning("Введите имя или инициалы")
+                missing = missing_new_patient_fields(name, phone, year)
+                if missing:
+                    st.warning("Заполните: " + ", ".join(missing) + ".")
                 else:
                     pid = create_patient(name.strip(), year, phone.strip(),
                                          anamnesis.strip(), notes.strip())
