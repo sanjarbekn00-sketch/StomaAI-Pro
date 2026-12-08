@@ -4,3 +4,4 @@ fpdf2>=2.8
 Pillow>=10.0
 psycopg2-binary>=2.9
 pyzipper>=0.3.6
+tzdata>=2024.1
