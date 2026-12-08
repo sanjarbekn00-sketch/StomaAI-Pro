@@ -99,55 +99,105 @@ def check_password() -> bool:
 
 
 # --- 4. БАЗА ДАННЫХ ---
-def db_connect() -> sqlite3.Connection:
+# Если в Secrets задан DATABASE_URL (облачная Postgres, например Supabase),
+# записи хранятся там и не пропадают при перезапуске Streamlit Cloud.
+# Без DATABASE_URL используется локальный файл SQLite (удобно для теста на ПК).
+DATABASE_URL = get_setting("DATABASE_URL")
+USE_PG = bool(DATABASE_URL)
+PH = "%s" if USE_PG else "?"   # плейсхолдер параметров в SQL
+
+if USE_PG:
+    import psycopg2
+
+
+def db_connect():
+    if USE_PG:
+        # Шифрованное соединение по умолчанию (если в ссылке не указано иное)
+        extra = {} if "sslmode=" in DATABASE_URL else {"sslmode": "require"}
+        return psycopg2.connect(DATABASE_URL, connect_timeout=10, **extra)
     return sqlite3.connect(DB_PATH, timeout=10)
 
 
+def _run(sql: str, params: tuple = (), fetch: str | None = None, commit: bool = False):
+    """Выполнить один запрос и сразу закрыть соединение."""
+    with closing(db_connect()) as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute(sql.replace("?", PH), params)
+            result = None
+            if fetch == "one":
+                result = cur.fetchone()
+            elif fetch == "all":
+                result = cur.fetchall()
+            if commit:
+                conn.commit()
+            return result
+        finally:
+            cur.close()
+
+
+@st.cache_resource(show_spinner=False)
 def init_db() -> None:
-    with closing(db_connect()) as conn, conn:
-        conn.execute(
+    """Создает таблицу один раз за запуск сервера."""
+    if USE_PG:
+        _run(
             """CREATE TABLE IF NOT EXISTS patients (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   id BIGSERIAL PRIMARY KEY,
                    name TEXT NOT NULL,
                    date TEXT NOT NULL,
                    complaint TEXT,
                    analysis TEXT NOT NULL
-               )"""
+               )""",
+            commit=True,
         )
-        # Миграция старой БД (без колонки complaint)
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(patients)")}
-        if "complaint" not in cols:
-            conn.execute("ALTER TABLE patients ADD COLUMN complaint TEXT")
+        # Закрываем таблицу от публичного REST API Supabase: без политик RLS
+        # анонимный ключ ничего не прочитает. Само приложение входит как
+        # владелец БД и видит все записи.
+        _run("ALTER TABLE patients ENABLE ROW LEVEL SECURITY", commit=True)
+        return
+
+    _run(
+        """CREATE TABLE IF NOT EXISTS patients (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               name TEXT NOT NULL,
+               date TEXT NOT NULL,
+               complaint TEXT,
+               analysis TEXT NOT NULL
+           )""",
+        commit=True,
+    )
+    # Миграция старой БД (без колонки complaint)
+    cols = {row[1] for row in _run("PRAGMA table_info(patients)", fetch="all")}
+    if "complaint" not in cols:
+        _run("ALTER TABLE patients ADD COLUMN complaint TEXT", commit=True)
 
 
 def save_to_db(name: str, complaint: str, analysis: str) -> int:
     date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    with closing(db_connect()) as conn, conn:
-        cur = conn.execute(
-            "INSERT INTO patients (name, date, complaint, analysis) VALUES (?, ?, ?, ?)",
-            (name, date_str, complaint, analysis),
-        )
-        return cur.lastrowid
+    row = _run(
+        "INSERT INTO patients (name, date, complaint, analysis) "
+        "VALUES (?, ?, ?, ?) RETURNING id",
+        (name, date_str, complaint, analysis),
+        fetch="one",
+        commit=True,
+    )
+    return int(row[0])
 
 
 def list_records() -> list[tuple]:
-    with closing(db_connect()) as conn:
-        return conn.execute(
-            "SELECT id, name, date FROM patients ORDER BY id DESC"
-        ).fetchall()
+    return _run("SELECT id, name, date FROM patients ORDER BY id DESC", fetch="all")
 
 
 def get_record(rec_id: int) -> tuple | None:
-    with closing(db_connect()) as conn:
-        return conn.execute(
-            "SELECT id, name, date, complaint, analysis FROM patients WHERE id = ?",
-            (rec_id,),
-        ).fetchone()
+    return _run(
+        "SELECT id, name, date, complaint, analysis FROM patients WHERE id = ?",
+        (rec_id,),
+        fetch="one",
+    )
 
 
 def delete_record(rec_id: int) -> None:
-    with closing(db_connect()) as conn, conn:
-        conn.execute("DELETE FROM patients WHERE id = ?", (rec_id,))
+    _run("DELETE FROM patients WHERE id = ?", (rec_id,), commit=True)
 
 
 # --- 5. PDF ---
@@ -335,7 +385,20 @@ if not check_password():
     render_footer()
     st.stop()
 
-init_db()
+try:
+    init_db()
+except Exception as e:  # noqa: BLE001
+    st.error(
+        "Не удалось подключиться к базе данных. Проверьте DATABASE_URL "
+        f"в Settings → Secrets.\n\nПодробности: {type(e).__name__}"
+    )
+    st.stop()
+
+if not USE_PG:
+    st.warning(
+        "Архив хранится во временном файле и сотрется при перезапуске сервера. "
+        "Чтобы записи сохранялись навсегда, добавьте DATABASE_URL в Secrets."
+    )
 
 if not API_KEY:
     st.error(
