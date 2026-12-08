@@ -175,6 +175,7 @@ def init_db() -> None:
         _run("ALTER TABLE patient_cards ADD COLUMN IF NOT EXISTS doctor_id BIGINT", commit=True)
         for col, typ in PORTAL_COLUMNS:
             _run(f"ALTER TABLE patient_cards ADD COLUMN IF NOT EXISTS {col} {typ}", commit=True)
+        _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS doctor_note TEXT", commit=True)
         # Закрываем таблицы от публичного REST API Supabase: без политик RLS
         # анонимный ключ ничего не прочитает. Само приложение входит как
         # владелец БД и видит все записи.
@@ -193,6 +194,8 @@ def init_db() -> None:
         for col, typ in PORTAL_COLUMNS:
             if col not in card_cols:
                 _run(f"ALTER TABLE patient_cards ADD COLUMN {col} {typ}", commit=True)
+        if "doctor_note" not in cols:
+            _run("ALTER TABLE patients ADD COLUMN doctor_note TEXT", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_visits_patient ON patients (patient_id)", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_cards_doctor ON patient_cards (doctor_id)", commit=True)
     _migrate_old_records()
@@ -375,7 +378,7 @@ def save_visit(pid: int, name: str, complaint: str, analysis: str) -> int:
 
 def list_visits(pid: int, did: int) -> list[tuple]:
     return _run(
-        "SELECT v.id, v.date, v.complaint, v.analysis FROM patients v "
+        "SELECT v.id, v.date, v.complaint, v.analysis, v.doctor_note FROM patients v "
         "JOIN patient_cards c ON c.id = v.patient_id "
         "WHERE v.patient_id = ? AND c.doctor_id = ? ORDER BY v.id DESC",
         (pid, did),
@@ -384,13 +387,23 @@ def list_visits(pid: int, did: int) -> list[tuple]:
 
 
 def get_record(rec_id: int, did: int) -> tuple | None:
-    """(id, имя, дата, жалобы, заключение, id пациента); имя берется из карточки."""
+    """(id, имя, дата, жалобы, заключение ИИ, id пациента, заключение врача)."""
     return _run(
-        "SELECT v.id, c.name, v.date, v.complaint, v.analysis, v.patient_id "
+        "SELECT v.id, c.name, v.date, v.complaint, v.analysis, v.patient_id, v.doctor_note "
         "FROM patients v JOIN patient_cards c ON c.id = v.patient_id "
         "WHERE v.id = ? AND c.doctor_id = ?",
         (rec_id, did),
         fetch="one",
+    )
+
+
+def save_doctor_note(rec_id: int, did: int, note: str) -> None:
+    """Собственное заключение врача к визиту (отдельно от заключения ИИ)."""
+    _run(
+        "UPDATE patients SET doctor_note = ? WHERE id = ? AND patient_id IN "
+        "(SELECT id FROM patient_cards WHERE doctor_id = ?)",
+        (note, rec_id, did),
+        commit=True,
     )
 
 
@@ -581,7 +594,7 @@ def set_patient_own_password(pid: int, password: str) -> None:
 
 
 def list_portal_visits(pid: int) -> list[tuple]:
-    return _run("SELECT id, date, complaint, analysis FROM patients "
+    return _run("SELECT id, date, complaint, analysis, doctor_note FROM patients "
                 "WHERE patient_id = ? ORDER BY id DESC", (pid,), fetch="all")
 
 
@@ -618,7 +631,8 @@ def _clean_inline(text: str) -> str:
     return text.strip()
 
 
-def build_pdf(name: str, date: str, complaint: str | None, analysis: str) -> bytes:
+def build_pdf(name: str, date: str, complaint: str | None, analysis: str,
+              doctor_note: str | None = None) -> bytes:
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
@@ -649,7 +663,15 @@ def build_pdf(name: str, date: str, complaint: str | None, analysis: str) -> byt
         write("Клиническая картина и жалобы", 12, bold_style, 7)
         write(complaint, 10)
         pdf.ln(3)
+    if (doctor_note or "").strip():
+        write("Заключение врача", 13, bold_style, 8)
+        write(doctor_note.strip(), 10)
+        pdf.ln(4)
+        y = pdf.get_y()
+        pdf.line(pdf.l_margin, y, pdf.w - pdf.r_margin, y)
+        pdf.ln(3)
 
+    write("Заключение ИИ (ознакомительное, не является диагнозом)", 13, bold_style, 8)
     for raw in analysis.splitlines():
         line = raw.rstrip()
         if not line.strip():
@@ -676,7 +698,7 @@ def build_pdf(name: str, date: str, complaint: str | None, analysis: str) -> byt
 
     pdf.ln(4)
     write(
-        "ВНИМАНИЕ: документ сформирован ИИ и носит ознакомительный характер. "
+        "ВНИМАНИЕ: заключение ИИ носит ознакомительный характер. "
         "Не является медицинским заключением. Окончательный диагноз и лечение "
         "определяет лечащий врач после очного осмотра.",
         8,
@@ -685,8 +707,9 @@ def build_pdf(name: str, date: str, complaint: str | None, analysis: str) -> byt
 
 
 @st.cache_data(show_spinner=False, max_entries=300)
-def cached_pdf(name: str, date: str, complaint: str | None, analysis: str) -> bytes:
-    return build_pdf(name, date, complaint, analysis)
+def cached_pdf(name: str, date: str, complaint: str | None, analysis: str,
+               doctor_note: str | None = None) -> bytes:
+    return build_pdf(name, date, complaint, analysis, doctor_note)
 
 
 def safe_filename(text: str) -> str:
@@ -821,16 +844,20 @@ def formula_html(formula: dict[str, str]) -> str:
     )
 
 
+AI_LABEL = "🤖 Заключение ИИ (ознакомительное, не является диагнозом)"
+DOCTOR_LABEL = "🩺 Заключение врача"
+
+
 def visit_title(date: str, complaint: str | None) -> str:
     first = (complaint or "").strip().splitlines()[0] if (complaint or "").strip() else "анализ снимка"
     return f"{date} · {first[:70]}{'…' if len(first) > 70 else ''}"
 
 
-def pdf_button(rec: tuple, key: str, **kwargs) -> None:
+def pdf_button(rec: tuple, key: str, doctor_note: str | None = None, **kwargs) -> None:
     _, name, date, complaint, analysis = rec[:5]
     st.download_button(
         "📥 Скачать PDF",
-        data=cached_pdf(name, date, complaint, analysis),
+        data=cached_pdf(name, date, complaint, analysis, doctor_note),
         file_name=f"Protocol_{safe_filename(name)}_{date[:10]}.pdf",
         mime="application/pdf",
         key=key,
@@ -933,18 +960,30 @@ def patient_portal(p: dict) -> None:
         st.caption("Обозначения: " + ", ".join(f"**{k}** {TOOTH_STATUSES[k]}" for k in used))
 
     st.subheader("📋 Мои заключения")
-    st.info("Заключения подготовлены с помощью ИИ и носят ознакомительный характер. Они не "
-            "заменяют очную консультацию: диагноз и лечение определяет ваш врач. Любые "
+    st.info("У каждого визита два заключения. «🩺 Заключение врача» написал ваш врач. "
+            "«🤖 Заключение ИИ» подготовлено искусственным интеллектом и носит "
+            "ознакомительный характер: диагноз и лечение определяет врач. Любые "
             "препараты принимайте только по его назначению.")
     visits = list_portal_visits(p["id"])
     if not visits:
         st.write("Заключений пока нет.")
-    for v_id, v_date, v_complaint, v_analysis in visits:
-        with st.expander(visit_title(v_date, v_complaint)):
+    for v_id, v_date, v_complaint, v_analysis, v_note in visits:
+        has_note = bool((v_note or "").strip())
+        tail = " · 🩺 есть заключение врача" if has_note else ""
+        with st.expander(visit_title(v_date, v_complaint) + tail):
             if (v_complaint or "").strip():
                 st.write(f"**Жалобы:** {v_complaint}")
-            st.markdown(v_analysis)
-            pdf_button((v_id, p["name"], v_date, v_complaint, v_analysis), f"p_dl_{v_id}")
+            st.markdown(f"#### {DOCTOR_LABEL}")
+            if has_note:
+                with st.container(border=True):
+                    st.markdown(v_note)
+            else:
+                st.caption("Врач пока не добавил свое заключение.")
+            st.markdown(f"#### {AI_LABEL}")
+            with st.container(border=True):
+                st.markdown(v_analysis)
+            pdf_button((v_id, p["name"], v_date, v_complaint, v_analysis), f"p_dl_{v_id}",
+                       doctor_note=v_note)
 
 
 def logout() -> None:
@@ -1158,11 +1197,12 @@ def page_new_analysis() -> None:
     last = get_record(last_id, DID) if last_id else None
     if last:
         st.divider()
-        st.subheader(f"Заключение: {last[1]} ({last[2]})")
+        st.subheader(f"Заключение ИИ: {last[1]} ({last[2]})")
+        st.caption(AI_LABEL + ". Свое заключение врача можно добавить в карточке пациента.")
         st.markdown(last[4])
         c1, c2 = st.columns(2)
         with c1:
-            pdf_button(last, "dl_current", use_container_width=True)
+            pdf_button(last, "dl_current", doctor_note=last[6], use_container_width=True)
         with c2:
             if last[5]:
                 st.button("🗂 Карточка пациента", on_click=go_to_card, args=(last[5],),
@@ -1285,12 +1325,24 @@ def render_card(pid: int) -> None:
     st.subheader("📋 История визитов")
     if not visits:
         st.write("Визитов пока нет")
-    for v_id, v_date, v_complaint, v_analysis in visits:
-        with st.expander(visit_title(v_date, v_complaint)):
+    for v_id, v_date, v_complaint, v_analysis, v_note in visits:
+        tail = " · 🩺" if (v_note or "").strip() else ""
+        with st.expander(visit_title(v_date, v_complaint) + tail):
             if (v_complaint or "").strip():
                 st.write(f"**Жалобы:** {v_complaint}")
-            st.markdown(v_analysis)
-            pdf_button((v_id, p["name"], v_date, v_complaint, v_analysis), f"dl_{v_id}")
+            with st.form(f"note_{v_id}"):
+                note = st.text_area(
+                    f"{DOCTOR_LABEL} (ваш диагноз и назначения, пациент увидит его в кабинете)",
+                    v_note or "", height=120,
+                )
+                if st.form_submit_button("Сохранить заключение врача"):
+                    save_doctor_note(v_id, DID, note.strip())
+                    st.rerun()
+            st.markdown(f"#### {AI_LABEL}")
+            with st.container(border=True):
+                st.markdown(v_analysis)
+            pdf_button((v_id, p["name"], v_date, v_complaint, v_analysis), f"dl_{v_id}",
+                       doctor_note=v_note)
             st.write("")
             sure = st.checkbox("Удалить этот визит", key=f"del_chk_{v_id}")
             if sure and st.button("Удалить безвозвратно", key=f"del_{v_id}"):
