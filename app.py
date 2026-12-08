@@ -12,6 +12,7 @@ import base64
 import csv
 import hashlib
 import hmac
+import html
 import io
 import json
 import os
@@ -19,7 +20,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import streamlit as st
@@ -29,6 +30,7 @@ from google.genai import types
 from PIL import Image
 
 import backup_core
+import booking_core as bk
 
 # --- 0. НАСТРОЙКИ СТРАНИЦЫ (должно быть первым вызовом st.*) ---
 st.set_page_config(page_title="StomaAI PRO", page_icon="🦷", layout="wide")
@@ -203,6 +205,33 @@ def init_db() -> None:
            )""",
         commit=True,
     )
+    # Запись на прием: расписание врача (одна строка на врача, JSON)
+    _run(
+        """CREATE TABLE IF NOT EXISTS doctor_schedule (
+               doctor_id BIGINT PRIMARY KEY,
+               schedule TEXT NOT NULL,
+               updated TEXT NOT NULL
+           )""",
+        commit=True,
+    )
+    # Записи на прием. start_at: "ГГГГ-ММ-ДД ЧЧ:ММ" по Ташкенту.
+    # reminded_at: когда отправили напоминание (для будущего бота Telegram).
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS appointments (
+               id {id_col},
+               doctor_id BIGINT NOT NULL,
+               patient_id BIGINT NOT NULL,
+               start_at TEXT NOT NULL,
+               minutes INTEGER NOT NULL,
+               status TEXT NOT NULL,
+               note TEXT,
+               created_by TEXT,
+               created TEXT NOT NULL,
+               changed TEXT,
+               reminded_at TEXT
+           )""",
+        commit=True,
+    )
     if USE_PG:
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS complaint TEXT", commit=True)
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS patient_id BIGINT", commit=True)
@@ -220,6 +249,8 @@ def init_db() -> None:
         _run("ALTER TABLE clinic_settings ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE visit_chat ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY", commit=True)
+        _run("ALTER TABLE doctor_schedule ENABLE ROW LEVEL SECURITY", commit=True)
+        _run("ALTER TABLE appointments ENABLE ROW LEVEL SECURITY", commit=True)
     else:
         cols = {row[1] for row in _run("PRAGMA table_info(patients)", fetch="all")}
         if "complaint" not in cols:
@@ -240,6 +271,12 @@ def init_db() -> None:
     _run("CREATE INDEX IF NOT EXISTS idx_cards_doctor ON patient_cards (doctor_id)", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_chat_visit ON visit_chat (visit_id)", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log (created)", commit=True)
+    _run("CREATE INDEX IF NOT EXISTS idx_appt_doctor ON appointments (doctor_id, start_at)",
+         commit=True)
+    _run("CREATE INDEX IF NOT EXISTS idx_appt_patient ON appointments (patient_id)", commit=True)
+    # Последняя защита от двойной записи: в одно время у врача одна живая запись
+    _run("CREATE UNIQUE INDEX IF NOT EXISTS uq_appt_slot ON appointments (doctor_id, start_at) "
+         "WHERE status IN ('booked', 'done', 'no_show')", commit=True)
     _migrate_old_records()
     bootstrap_admin(reset=get_setting("ADMIN_RESET", "").strip().lower() in ("1", "true", "yes", "да"))
 
@@ -268,7 +305,8 @@ def _migrate_old_records() -> None:
 
 
 def _now() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M")
+    """Текущее время по Ташкенту (сервер Streamlit Cloud живет по UTC)."""
+    return bk.now_local().strftime("%Y-%m-%d %H:%M")
 
 
 # Журнал действий. Запись в журнал никогда не должна ломать работу врача,
@@ -299,6 +337,13 @@ AUDIT_ACTIONS = {
     "backup": "💾 Скачал резервную копию",
     "restore": "♻️ Восстановил базу из копии",
     "audit_export": "📥 Скачал журнал",
+    "schedule": "⚙️ Изменил часы работы",
+    "appt_book": "📅 Записал на прием",
+    "appt_cancel": "🚫 Отменил запись",
+    "appt_done": "✅ Отметил: пациент пришел",
+    "appt_no_show": "❌ Отметил: пациент не пришел",
+    "patient_appt_book": "🙂📅 Пациент записался",
+    "patient_appt_cancel": "🙂🚫 Пациент отменил запись",
 }
 AUDIT_SHOW_LIMIT = 2000      # сколько последних записей показывать в журнале
 
@@ -309,7 +354,7 @@ def log_action(action: str, doctor: dict | None = None, patient_id: int | None =
         _run(
             "INSERT INTO audit_log (created, doctor_id, doctor_name, action, patient_id, "
             "patient_name, details) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            (datetime.now(bk.TZ).strftime("%Y-%m-%d %H:%M:%S"),
              doctor["id"] if doctor else None,
              (f"{doctor['full_name']} ({doctor['username']})" if doctor else None),
              action, patient_id, patient_name, (details or "")[:500]),
@@ -426,6 +471,8 @@ def delete_patient(pid: int, did: int) -> None:
     _run("DELETE FROM visit_chat WHERE visit_id IN (SELECT id FROM patients WHERE patient_id = ?)",
          (pid,), commit=True)
     _run("DELETE FROM patients WHERE patient_id = ?", (pid,), commit=True)
+    _run("DELETE FROM appointments WHERE patient_id = ? AND doctor_id = ?", (pid, did),
+         commit=True)
     _run("DELETE FROM patient_cards WHERE id = ? AND doctor_id = ?", (pid, did), commit=True)
 
 
@@ -813,19 +860,138 @@ def authenticate_patient(phone: str, full_name: str, birth_year: int | None) -> 
 def get_portal_patient(pid: int) -> dict | None:
     """Карточка для кабинета пациента (без заметок врача), только если доступ открыт."""
     row = _run(
-        "SELECT c.id, c.name, c.birth_year, c.phone, c.anamnesis, c.dental_formula, d.full_name, c.portal_login "
+        "SELECT c.id, c.name, c.birth_year, c.phone, c.anamnesis, c.dental_formula, d.full_name, "
+        "c.portal_login, c.doctor_id, COALESCE(d.active, 0) "
         "FROM patient_cards c LEFT JOIN doctors d ON d.id = c.doctor_id "
         "WHERE c.id = ? AND c.portal_active = 1",
         (pid,),
         fetch="one",
     )
-    keys = ("id", "name", "birth_year", "phone", "anamnesis", "dental_formula", "doctor", "login")
+    keys = ("id", "name", "birth_year", "phone", "anamnesis", "dental_formula", "doctor", "login",
+            "doctor_id", "doctor_active")
     return dict(zip(keys, row)) if row else None
 
 
 def list_portal_visits(pid: int) -> list[tuple]:
     return _run("SELECT id, date, complaint, analysis, doctor_note FROM patients "
                 "WHERE patient_id = ? ORDER BY id DESC", (pid,), fetch="all")
+
+
+# --- 4b. ЗАПИСЬ НА ПРИЕМ (логика окон и защита от накладок в booking_core.py) ---
+BOOKING_DAYS_AHEAD = 30        # на сколько дней вперед пациент видит окна
+PATIENT_MIN_LEAD_MIN = 60      # пациент записывается не позже чем за час до приема
+PATIENT_MAX_ACTIVE = 2         # сколько будущих записей может быть у пациента сразу
+PATIENT_CANCEL_HOURS = 2       # пациент сам отменяет запись не позже чем за 2 часа
+APPT_FIELDS = ("id", "doctor_id", "patient_id", "start_at", "minutes", "status", "note",
+               "created_by", "patient_name", "phone")
+
+
+def get_schedule(did: int) -> dict | None:
+    row = _run("SELECT schedule FROM doctor_schedule WHERE doctor_id = ?", (did,), fetch="one")
+    return bk.parse_schedule(row[0]) if row else None
+
+
+def save_schedule(did: int, schedule: dict) -> None:
+    raw = bk.dump_schedule(schedule)
+    if _run("SELECT 1 FROM doctor_schedule WHERE doctor_id = ?", (did,), fetch="one"):
+        _run("UPDATE doctor_schedule SET schedule = ?, updated = ? WHERE doctor_id = ?",
+             (raw, _now(), did), commit=True)
+    else:
+        _run("INSERT INTO doctor_schedule (doctor_id, schedule, updated) VALUES (?, ?, ?)",
+             (did, raw, _now()), commit=True)
+
+
+def _appt_rows(where: str, params: tuple) -> list[dict]:
+    rows = _run(
+        "SELECT a.id, a.doctor_id, a.patient_id, a.start_at, a.minutes, a.status, a.note, "
+        "a.created_by, c.name, c.phone FROM appointments a "
+        f"LEFT JOIN patient_cards c ON c.id = a.patient_id WHERE {where} ORDER BY a.start_at",
+        params, fetch="all",
+    ) or []
+    return [dict(zip(APPT_FIELDS, r)) for r in rows]
+
+
+def list_appointments(did: int, day_from: date, day_to: date) -> list[dict]:
+    """Записи врача с day_from по day_to включительно (и отмененные тоже)."""
+    return _appt_rows("a.doctor_id = ? AND a.start_at >= ? AND a.start_at < ?",
+                      (did, day_from.isoformat(), (day_to + timedelta(days=1)).isoformat()))
+
+
+def list_patient_appointments(pid: int, upcoming: bool = True) -> list[dict]:
+    if upcoming:
+        return _appt_rows("a.patient_id = ? AND a.status = ? AND a.start_at >= ?",
+                          (pid, bk.BOOKED, bk.to_str(bk.now_local())))
+    return _appt_rows("a.patient_id = ?", (pid,))
+
+
+def get_appointment(appt_id: int) -> dict | None:
+    rows = _appt_rows("a.id = ?", (appt_id,))
+    return rows[0] if rows else None
+
+
+def busy_on_day(did: int, day: date) -> list[tuple[datetime, int]]:
+    with closing(db_connect()) as conn:
+        return bk.busy_on_day(conn, USE_PG, did, day)
+
+
+def book_appointment(did: int, pid: int, start: datetime, minutes: int, by: str,
+                     note: str = "") -> int:
+    """Записать пациента. При накладке бросает bk.BookingError с понятным текстом."""
+    with closing(db_connect()) as conn:
+        return bk.book(conn, USE_PG, did, pid, start, minutes, by, note)
+
+
+def set_appt_status(appt_id: int, did: int, status: str) -> None:
+    _run("UPDATE appointments SET status = ?, changed = ? WHERE id = ? AND doctor_id = ?",
+         (status, bk.to_str(bk.now_local()), appt_id, did), commit=True)
+
+
+def patient_cancel_appointment(appt_id: int, pid: int) -> str | None:
+    """Отмена пациентом. Возвращает текст ошибки или None при успехе."""
+    a = get_appointment(appt_id)
+    if not a or a["patient_id"] != pid or a["status"] != bk.BOOKED:
+        return "Запись не найдена"
+    if bk.from_str(a["start_at"]) - bk.now_local() < timedelta(hours=PATIENT_CANCEL_HOURS):
+        return (f"До приема меньше {PATIENT_CANCEL_HOURS} ч: отменить можно только "
+                "по телефону клиники")
+    _run("UPDATE appointments SET status = ?, changed = ? WHERE id = ? AND patient_id = ? "
+         "AND status = ?", (bk.CANCELLED, bk.to_str(bk.now_local()), appt_id, pid, bk.BOOKED),
+         commit=True)
+    return None
+
+
+def day_free_slots(did: int, schedule: dict, day: date,
+                   lead_minutes: int = 0) -> list[datetime]:
+    not_before = bk.now_local() + timedelta(minutes=lead_minutes)
+    if day < not_before.date():
+        return []
+    return bk.free_slots(schedule, day, busy_on_day(did, day), not_before)
+
+
+def nearest_free_days(did: int, schedule: dict, start: date, lead_minutes: int,
+                      limit: int = 3) -> list[tuple[date, int]]:
+    """Ближайшие дни со свободными окнами: [(день, сколько окон)]."""
+    found = []
+    today = bk.now_local().date()
+    last = today + timedelta(days=BOOKING_DAYS_AHEAD)
+    day = max(start, today)
+    while day <= last and len(found) < limit:
+        if bk.grid_slots(schedule, day):
+            n = len(day_free_slots(did, schedule, day, lead_minutes))
+            if n:
+                found.append((day, n))
+        day += timedelta(days=1)
+    return found
+
+
+def appt_when(start_at: str) -> str:
+    """'2026-12-10 09:30' -> 'Чт, 10.12.2026 в 09:30'."""
+    dt = bk.from_str(start_at)
+    return f"{bk.WEEKDAYS[dt.weekday()]}, {dt:%d.%m.%Y} в {dt:%H:%M}"
+
+
+def day_title(day: date) -> str:
+    return f"{bk.WEEKDAYS_FULL[day.weekday()]}, {day:%d.%m.%Y}"
 
 
 # --- 5. PDF ---
@@ -1570,8 +1736,99 @@ def login_screen() -> None:
                        + " или обратитесь к врачу.")
 
 
+def pick_time(label: str, slots: list[datetime], key: str) -> datetime | None:
+    """Выбор времени кнопками (на телефоне удобнее, чем список)."""
+    fmt = lambda d: d.strftime("%H:%M")  # noqa: E731
+    if hasattr(st, "pills"):
+        return st.pills(label, slots, format_func=fmt, selection_mode="single", key=key)
+    return st.radio(label, slots, format_func=fmt, horizontal=True, index=None, key=key)
+
+
+def render_patient_booking(p: dict) -> None:
+    """Кабинет пациента: свои записи, отмена и запись в свободное окно врача."""
+    st.subheader("📅 Запись на прием")
+    msg = ss.pop("_p_bk_msg", None)
+    if msg:
+        st.success(msg)
+    clinic_phone = (get_clinic().get("phone") or "").strip()
+    upcoming = list_patient_appointments(p["id"])
+    now = bk.now_local()
+    for a in upcoming:
+        with st.container(border=True):
+            c1, c2 = st.columns([0.7, 0.3])
+            c1.markdown(f"**{appt_when(a['start_at'])}** · {a['minutes']} мин"
+                        + (f" · врач {p['doctor']}" if p["doctor"] else ""))
+            if (a["note"] or "").strip():
+                c1.caption(f"Комментарий: {a['note']}")
+            if bk.from_str(a["start_at"]) - now >= timedelta(hours=PATIENT_CANCEL_HOURS):
+                if c2.button("Отменить запись", key=f"p_cancel_{a['id']}"):
+                    err = patient_cancel_appointment(a["id"], p["id"])
+                    if err:
+                        st.warning(err)
+                    else:
+                        log_action("patient_appt_cancel", None, p["id"], p["name"],
+                                   f"{a['start_at']}, врач {p['doctor'] or '—'}")
+                        ss["_p_bk_msg"] = f"Запись на {appt_when(a['start_at'])} отменена."
+                        st.rerun()
+            else:
+                c2.caption("Отменить можно по телефону клиники"
+                           + (f": {clinic_phone}" if clinic_phone else ""))
+
+    did = p.get("doctor_id")
+    schedule = get_schedule(did) if did and p.get("doctor_active") else None
+    if not schedule or not schedule["days"]:
+        st.caption("Ваш врач пока не открыл онлайн-запись. Запишитесь по телефону клиники"
+                   + (f": {clinic_phone}." if clinic_phone else "."))
+        return
+    if len(upcoming) >= PATIENT_MAX_ACTIVE:
+        st.info(f"У вас уже есть {len(upcoming)} записи. Новую можно сделать после приема "
+                "или отменив одну из них.")
+        return
+
+    with st.expander("➕ Записаться на прием", expanded=not upcoming):
+        today = now.date()
+        last = today + timedelta(days=BOOKING_DAYS_AHEAD)
+        if not (isinstance(ss.get("p_bk_day"), date) and today <= ss["p_bk_day"] <= last):
+            first = nearest_free_days(did, schedule, today, PATIENT_MIN_LEAD_MIN, limit=1)
+            ss["p_bk_day"] = first[0][0] if first else today
+        day = st.date_input("1. Выберите день", min_value=today, max_value=last,
+                            format="DD.MM.YYYY", key="p_bk_day")
+        slots = day_free_slots(did, schedule, day, PATIENT_MIN_LEAD_MIN)
+        if not slots:
+            reason = ("врач в этот день не принимает" if not bk.grid_slots(schedule, day)
+                      else "все время уже занято")
+            st.warning(f"{day_title(day)}: {reason}.")
+            near = nearest_free_days(did, schedule, day + timedelta(days=1),
+                                     PATIENT_MIN_LEAD_MIN)
+            if near:
+                st.write("Ближайшие дни со свободным временем: "
+                         + ", ".join(f"**{d:%d.%m}** ({bk.WEEKDAYS[d.weekday()]}, окон: {n})"
+                                     for d, n in near))
+            return
+        choice = pick_time(f"2. Выберите время ({day_title(day)}, прием {schedule['slot']} мин)",
+                           slots, f"p_bk_slot_{day.isoformat()}")
+        note = st.text_input("3. Коротко, что беспокоит (по желанию)", max_chars=200,
+                             key="p_bk_note")
+        if st.button("Записаться", type="primary", key="p_bk_go"):
+            if not choice:
+                st.warning("Выберите время")
+                return
+            try:
+                book_appointment(did, p["id"], choice, schedule["slot"], "patient", note)
+            except bk.BookingError as e:
+                st.warning(str(e))
+                return
+            log_action("patient_appt_book", None, p["id"], p["name"],
+                       f"{bk.to_str(choice)}, врач {p['doctor'] or '—'}")
+            for k in ("p_bk_day", "p_bk_note"):
+                ss.pop(k, None)
+            ss["_p_bk_msg"] = (f"Вы записаны: {appt_when(bk.to_str(choice))}. "
+                               "Если планы изменятся, отмените запись здесь заранее.")
+            st.rerun()
+
+
 def patient_portal(p: dict) -> None:
-    """Кабинет пациента: только просмотр своих данных и заключений."""
+    """Кабинет пациента: свои данные, заключения и запись на прием."""
     with st.sidebar:
         st.title("StomaAI PRO")
         st.caption(f"🙂 {p['name']}")
@@ -1585,6 +1842,8 @@ def patient_portal(p: dict) -> None:
     c3.metric("Ваш врач", p["doctor"] or "—")
     if (p["anamnesis"] or "").strip():
         st.write(f"**Анамнез:** {p['anamnesis']}")
+
+    render_patient_booking(p)
 
     formula = parse_formula(p["dental_formula"])
     if formula:
@@ -1679,6 +1938,7 @@ if not API_KEY:
 # --- 9. НАВИГАЦИЯ ---
 PAGE_NEW = "🔬 Новый анализ"
 PAGE_PATIENTS = "🗂 Пациенты"
+PAGE_APPTS = "📅 Записи на прием"
 PAGE_DOCTORS = "👥 Врачи"
 PAGE_CLINIC = "🏥 Клиника и PDF"
 PAGE_BACKUP = "🛡 Копии и журнал"
@@ -1723,7 +1983,7 @@ def missing_new_patient_fields(name: str, phone: str, year: int | None) -> list[
 with st.sidebar:
     st.image("https://cdn-icons-png.flaticon.com/512/3467/3467830.png", width=80)
     st.title("StomaAI PRO")
-    pages = [PAGE_NEW, PAGE_PATIENTS] + ([PAGE_DOCTORS, PAGE_CLINIC, PAGE_BACKUP] if me["is_admin"] else [])
+    pages = [PAGE_NEW, PAGE_PATIENTS, PAGE_APPTS] + ([PAGE_DOCTORS, PAGE_CLINIC, PAGE_BACKUP] if me["is_admin"] else [])
     page = st.radio("Раздел", pages, key="nav")
     st.write("---")
     st.caption(f"👤 {me['full_name']} ({me['username']})"
@@ -1964,6 +2224,9 @@ def render_card(pid: int) -> None:
                     st.rerun()
 
     st.divider()
+    render_card_appointments(pid)
+
+    st.divider()
     render_formula(pid, parse_formula(p["dental_formula"]))
 
     st.divider()
@@ -2065,6 +2328,387 @@ def page_patients() -> None:
     )
     st.divider()
     render_card(sel)
+
+
+# --- 11b. ЗАПИСЬ НА ПРИЕМ (врач) ---
+STATUS_STYLE = {          # цвета ячеек недельного календаря
+    bk.BOOKED: "background:#dbeafe;color:#1e3a8a",
+    bk.DONE: "background:#dcfce7;color:#14532d",
+    bk.NO_SHOW: "background:#fee2e2;color:#7f1d1d",
+}
+FREE_STYLE = "background:#f0fdf4;color:#15803d"
+OFF_STYLE = "background:rgba(128,128,128,.08);color:#94a3b8"
+
+
+def schedule_summary(schedule: dict) -> str:
+    groups: dict[tuple, list[str]] = {}
+    for d in range(7):
+        span = schedule["days"].get(str(d))
+        if span:
+            groups.setdefault(tuple(span), []).append(bk.WEEKDAYS[d])
+    if not groups:
+        return "рабочие дни не выбраны"
+    parts = [f"{', '.join(days)} {a}–{b}" for (a, b), days in groups.items()]
+    brk = schedule.get("break")
+    tail = f", обед {brk[0]}–{brk[1]}" if brk else ""
+    return "; ".join(parts) + tail + f", прием {schedule['slot']} мин"
+
+
+def flash_booking(text: str) -> None:
+    ss["_bk_msg"] = text
+
+
+def do_book(pid: int, pname: str, start: datetime, minutes: int, note: str) -> bool:
+    try:
+        book_appointment(DID, pid, start, minutes, "doctor", note)
+    except bk.BookingError as e:
+        st.warning(str(e))
+        return False
+    audit("appt_book", pid, pname, f"{bk.to_str(start)}, {minutes} мин")
+    flash_booking(f"{pname} записан(а): {appt_when(bk.to_str(start))}.")
+    return True
+
+
+def render_doctor_booking(prefix: str, schedule: dict | None, pid: int | None = None) -> None:
+    """Форма «записать пациента»: в разделе записей и в карточке пациента."""
+    if not schedule or not schedule["days"]:
+        st.info("Сначала укажите свои часы работы: раздел «📅 Записи на прием», "
+                "вкладка «⚙️ Мои часы работы».")
+        return
+    if pid is None:
+        patients = list_patients(DID)
+        if not patients:
+            st.info("Пациентов пока нет. Добавьте пациента в разделе «🗂 Пациенты».")
+            return
+        by_id = {p["id"]: p for p in patients}
+        pid = st.selectbox("Пациент", list(by_id), format_func=lambda i: patient_label(by_id[i]),
+                           key=f"{prefix}_patient")
+        pname = by_id[pid]["name"]
+    else:
+        pname = (get_patient(pid, DID) or {}).get("name", "")
+    today = bk.now_local().date()
+    last = today + timedelta(days=180)
+    # Дату по умолчанию ставим сами: «сегодня» сервера (UTC) ночью отстает от Ташкента
+    if not (isinstance(ss.get(f"{prefix}_day"), date) and today <= ss[f"{prefix}_day"] <= last):
+        ss[f"{prefix}_day"] = today
+    day = st.date_input("День", min_value=today, max_value=last,
+                        format="DD.MM.YYYY", key=f"{prefix}_day")
+    custom = st.toggle("Другое время (вне сетки, например срочный пациент)",
+                       key=f"{prefix}_custom")
+    if custom:
+        c1, c2 = st.columns(2)
+        t = c1.time_input("Время", value=None, step=300, key=f"{prefix}_time")
+        minutes = c2.selectbox("Длительность, мин", bk.SLOT_CHOICES,
+                               index=bk.SLOT_CHOICES.index(schedule["slot"])
+                               if schedule["slot"] in bk.SLOT_CHOICES else 2,
+                               key=f"{prefix}_min")
+        start = datetime.combine(day, t) if t else None
+    else:
+        minutes = schedule["slot"]
+        slots = day_free_slots(DID, schedule, day)
+        if not slots:
+            reason = ("в этот день вы не принимаете" if not bk.grid_slots(schedule, day)
+                      else "свободных окон нет")
+            st.warning(f"{day_title(day)}: {reason}.")
+            near = nearest_free_days(DID, schedule, day + timedelta(days=1), 0)
+            if near:
+                st.caption("Ближайшие дни с окнами: " + ", ".join(
+                    f"{d:%d.%m} ({bk.WEEKDAYS[d.weekday()]}, {n})" for d, n in near))
+            return
+        start = pick_time(f"Свободное время, {day_title(day)}", slots, f"{prefix}_slot_{day}")
+    note = st.text_input("Комментарий (по желанию): цель визита", max_chars=200,
+                         key=f"{prefix}_note")
+    if st.button("📅 Записать", type="primary", key=f"{prefix}_go"):
+        if not start:
+            st.warning("Выберите время")
+        elif start < bk.now_local():
+            st.warning("Это время уже прошло")
+        elif do_book(pid, pname, start, minutes, note):
+            ss.pop(f"{prefix}_note", None)
+            st.rerun()
+
+
+def render_appt_row(a: dict, key: str, in_card: bool = False) -> None:
+    """Одна запись в дневном календаре: кто, когда и кнопки статуса."""
+    start = bk.from_str(a["start_at"])
+    end = start + timedelta(minutes=a["minutes"])
+    with st.container(border=True):
+        c1, c2 = st.columns([0.45, 0.55])
+        who = a["patient_name"] or "пациент удален"
+        when = (f"{bk.WEEKDAYS[start.weekday()]}, {start:%d.%m.%Y} " if in_card else "")
+        c1.markdown(f"**{when}{start:%H:%M}–{end:%H:%M}** · {bk.STATUS_TITLES.get(a['status'], '')}  \n"
+                    f"{who}" + (f" · {a['phone']}" if a["phone"] else ""))
+        extra = []
+        if a["created_by"] == "patient":
+            extra.append("🙂 записался сам через кабинет")
+        if (a["note"] or "").strip():
+            extra.append(f"комментарий: {a['note']}")
+        if extra:
+            c1.caption(" · ".join(extra))
+        pname = a["patient_name"] or ""
+        if a["status"] == bk.BOOKED:
+            b1, b2, b3 = c2.columns(3)
+            if b1.button("✅ Пришел", key=f"{key}_done"):
+                set_appt_status(a["id"], DID, bk.DONE)
+                audit("appt_done", a["patient_id"], pname, a["start_at"])
+                st.rerun()
+            if b2.button("❌ Не пришел", key=f"{key}_ns"):
+                set_appt_status(a["id"], DID, bk.NO_SHOW)
+                audit("appt_no_show", a["patient_id"], pname, a["start_at"])
+                st.rerun()
+            if b3.button("🚫 Отменить", key=f"{key}_cancel"):
+                set_appt_status(a["id"], DID, bk.CANCELLED)
+                audit("appt_cancel", a["patient_id"], pname, a["start_at"])
+                st.rerun()
+        elif a["status"] in (bk.DONE, bk.NO_SHOW):
+            if c2.button("↩️ Вернуть «Записан»", key=f"{key}_undo"):
+                set_appt_status(a["id"], DID, bk.BOOKED)
+                st.rerun()
+        if not in_card and a["patient_name"]:
+            c2.button("🗂 Карточка", key=f"{key}_card", on_click=go_to_card,
+                      args=(a["patient_id"],))
+
+
+def render_day(day: date, schedule: dict) -> None:
+    appts = list_appointments(DID, day, day)
+    live = [a for a in appts if a["status"] != bk.CANCELLED]
+    cancelled = [a for a in appts if a["status"] == bk.CANCELLED]
+    grid = bk.grid_slots(schedule, day)
+    busy = [(bk.from_str(a["start_at"]), a["minutes"]) for a in live]
+    now = bk.now_local()
+    free = [s for s in grid if s >= now and not bk.overlaps(s, schedule["slot"], busy)]
+
+    hours = bk.working_hours(schedule, day)
+    if hours:
+        brk = schedule.get("break")
+        st.caption(f"{day_title(day)}: прием {bk.hm_str(hours[0])}–{bk.hm_str(hours[1])}"
+                   + (f", обед {brk[0]}–{brk[1]}" if brk else ""))
+    else:
+        st.caption(f"{day_title(day)}: " + ("отпуск / выходной" if bk.is_day_off(schedule, day)
+                                           else "нерабочий день"))
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Записей", len(live))
+    c2.metric("Свободных окон", len(free))
+    c3.metric("Отменено", len(cancelled))
+
+    items = [(bk.from_str(a["start_at"]), 0, a) for a in live] + [(s, 1, None) for s in free]
+    if not items:
+        st.write("Записей нет.")
+    for start, kind, a in sorted(items, key=lambda x: (x[0], x[1])):
+        if a:
+            render_appt_row(a, f"day_{a['id']}")
+            continue
+        # Свободное окно: можно сразу записать пациента
+        with st.popover(f"🟩 {start:%H:%M} · свободно"):
+            patients = list_patients(DID)
+            if not patients:
+                st.write("Пациентов пока нет.")
+                continue
+            by_id = {p["id"]: p for p in patients}
+            k = f"free_{start:%Y%m%d%H%M}"
+            pid = st.selectbox("Пациент", list(by_id),
+                               format_func=lambda i: patient_label(by_id[i]), key=f"{k}_p")
+            note = st.text_input("Комментарий", max_chars=200, key=f"{k}_n")
+            if st.button(f"Записать на {start:%H:%M}", type="primary", key=f"{k}_go"):
+                if do_book(pid, by_id[pid]["name"], start, schedule["slot"], note):
+                    st.rerun()
+    if cancelled and st.checkbox("Показать отмененные", key=f"show_cancel_{day}"):
+        for a in cancelled:
+            render_appt_row(a, f"day_{a['id']}")
+
+
+def render_week(day: date, schedule: dict) -> None:
+    monday = day - timedelta(days=day.weekday())
+    days = [monday + timedelta(days=i) for i in range(7)]
+    appts = [a for a in list_appointments(DID, days[0], days[-1])
+             if a["status"] != bk.CANCELLED]
+    by_day: dict[date, list[dict]] = {d: [] for d in days}
+    for a in appts:
+        by_day.setdefault(bk.from_str(a["start_at"]).date(), []).append(a)
+    grids = {d: bk.grid_slots(schedule, d) for d in days}
+    # Воскресенье и субботу показываем, только если в них есть прием или записи
+    shown = [d for d in days if d.weekday() < 5 or grids[d] or by_day[d]]
+    times = sorted({s.time() for d in shown for s in grids[d]}
+                   | {bk.from_str(a["start_at"]).time() for a in appts})
+    now = bk.now_local()
+    st.caption(f"Неделя {days[0]:%d.%m} – {days[-1]:%d.%m.%Y} · записей: {len(appts)}")
+    if not times:
+        st.write("На этой неделе нет ни приема, ни записей.")
+        return
+
+    cell = "padding:4px 6px;border:1px solid rgba(128,128,128,.2);font-size:13px;"
+    head = "".join(
+        f"<th style='{cell}{'background:#e0f2fe;' if d == now.date() else ''}'>"
+        f"{bk.WEEKDAYS[d.weekday()]}<br>{d:%d.%m}</th>" for d in shown)
+    rows = []
+    for t in times:
+        tds = [f"<td style='{cell}font-weight:600'>{t:%H:%M}</td>"]
+        for d in shown:
+            moment = datetime.combine(d, t)
+            starts = [a for a in by_day[d] if bk.from_str(a["start_at"]) == moment]
+            inside = [a for a in by_day[d] if bk.from_str(a["start_at"]) < moment
+                      < bk.from_str(a["start_at"]) + timedelta(minutes=a["minutes"])]
+            if starts:
+                a = starts[0]
+                name = html.escape(" ".join((a["patient_name"] or "удален").split()[:2]))
+                icon = "🙂 " if a["created_by"] == "patient" else ""
+                tds.append(f"<td style='{cell}{STATUS_STYLE.get(a['status'], '')}'>"
+                           f"{icon}{name}</td>")
+            elif inside:
+                style = STATUS_STYLE.get(inside[0]["status"], "")
+                tds.append(f"<td style='{cell}{style}'>⋮</td>")
+            elif moment in grids[d] and moment >= now:
+                tds.append(f"<td style='{cell}{FREE_STYLE}'>свободно</td>")
+            else:
+                tds.append(f"<td style='{cell}{OFF_STYLE}'></td>")
+        rows.append("<tr>" + "".join(tds) + "</tr>")
+    st.markdown(
+        "<div style='overflow-x:auto'><table style='border-collapse:collapse;width:100%'>"
+        f"<tr><th style='{cell}'></th>{head}</tr>{''.join(rows)}</table></div>",
+        unsafe_allow_html=True,
+    )
+    st.caption("🟦 записан · 🟩 пришел · 🟥 не пришел · 🙂 записался сам · ⋮ продолжение "
+               "приема. Чтобы отметить пациента или отменить запись, откройте вид «День».")
+
+
+def render_schedule_editor(schedule: dict | None) -> None:
+    cur = schedule or bk.parse_schedule(bk.dump_schedule(bk.DEFAULT_SCHEDULE))
+    if schedule:
+        st.caption(f"Сейчас: {schedule_summary(schedule)}")
+    else:
+        st.info("Часы работы еще не заданы, поэтому пациенты не могут записаться онлайн. "
+                "Ниже стоят примерные часы: поправьте их и нажмите «Сохранить».")
+    with st.form("schedule_form"):
+        slot = st.selectbox("Длительность одного приема (окна), мин", bk.SLOT_CHOICES,
+                            index=bk.SLOT_CHOICES.index(cur["slot"])
+                            if cur["slot"] in bk.SLOT_CHOICES else 2)
+        st.markdown("**Рабочие дни и часы**")
+        rows = []
+        for d in range(7):
+            span = cur["days"].get(str(d))
+            c1, c2, c3 = st.columns([0.34, 0.33, 0.33])
+            on = c1.checkbox(bk.WEEKDAYS_FULL[d], value=bool(span), key=f"sch_on_{d}")
+            t1 = c2.time_input("С", value=bk.hm(span[0]) if span else bk.hm("09:00"),
+                               step=900, key=f"sch_from_{d}")
+            t2 = c3.time_input("До", value=bk.hm(span[1]) if span else bk.hm("18:00"),
+                               step=900, key=f"sch_to_{d}")
+            rows.append((d, on, t1, t2))
+        brk = cur.get("break")
+        st.markdown("**Обеденный перерыв**")
+        c1, c2, c3 = st.columns([0.34, 0.33, 0.33])
+        brk_on = c1.checkbox("Есть перерыв", value=bool(brk), key="sch_brk_on")
+        b1 = c2.time_input("С", value=bk.hm(brk[0]) if brk else bk.hm("13:00"), step=900,
+                           key="sch_brk_from")
+        b2 = c3.time_input("До", value=bk.hm(brk[1]) if brk else bk.hm("14:00"), step=900,
+                           key="sch_brk_to")
+        submitted = st.form_submit_button("Сохранить", type="primary")
+    if submitted:
+        bad = [bk.WEEKDAYS_FULL[d] for d, on, t1, t2 in rows if on and t1 >= t2]
+        if bad:
+            st.warning("Время «до» должно быть позже «с»: " + ", ".join(bad))
+        elif brk_on and b1 >= b2:
+            st.warning("Перерыв: время «до» должно быть позже «с»")
+        else:
+            new = {
+                "slot": slot,
+                "days": {str(d): [bk.hm_str(t1), bk.hm_str(t2)]
+                         for d, on, t1, t2 in rows if on},
+                "break": [bk.hm_str(b1), bk.hm_str(b2)] if brk_on else None,
+                "off": cur.get("off") or [],
+            }
+            save_schedule(DID, new)
+            audit("schedule", details=schedule_summary(new))
+            flash_booking("Часы работы сохранены. Уже сделанные записи не изменились.")
+            st.rerun()
+
+    st.markdown("**Выходные и отпуск** (в эти дни запись закрыта)")
+    if not schedule:
+        st.caption("Сначала сохраните часы работы.")
+        return
+    off = schedule.get("off") or []
+    today = bk.now_local().date()
+    for i, (a, b) in enumerate(off):
+        c1, c2 = st.columns([0.7, 0.3])
+        d1, d2 = date.fromisoformat(a), date.fromisoformat(b)
+        c1.write(f"{d1:%d.%m.%Y}" + (f" – {d2:%d.%m.%Y}" if d2 != d1 else "")
+                 + (" (прошло)" if d2 < today else ""))
+        if c2.button("Убрать", key=f"off_del_{i}"):
+            new = dict(schedule, off=[x for j, x in enumerate(off) if j != i])
+            save_schedule(DID, new)
+            audit("schedule", details=f"убран выходной {a} – {b}")
+            st.rerun()
+    with st.form("off_form", clear_on_submit=True):
+        rng = st.date_input("Добавить выходной или отпуск: выберите первый и последний день",
+                            value=(), min_value=today, format="DD.MM.YYYY")
+        if st.form_submit_button("Добавить"):
+            if not rng:
+                st.warning("Выберите дни в календаре")
+            else:
+                d1, d2 = (rng[0], rng[-1])
+                new = dict(schedule, off=off + [[d1.isoformat(), d2.isoformat()]])
+                save_schedule(DID, new)
+                audit("schedule", details=f"выходной {d1} – {d2}")
+                clash = [a for a in list_appointments(DID, d1, d2) if a["status"] == bk.BOOKED]
+                msg = "Выходной добавлен."
+                if clash:
+                    msg += (f" Внимание: на эти дни уже есть записи ({len(clash)}). Они не "
+                            "отменены: свяжитесь с пациентами и отмените их в календаре.")
+                flash_booking(msg)
+                st.rerun()
+
+
+def page_appointments() -> None:
+    st.title("📅 Записи на прием")
+    msg = ss.pop("_bk_msg", None)
+    if msg:
+        st.success(msg)
+    schedule = get_schedule(DID)
+    st.caption("Время везде ташкентское. Сейчас: "
+               f"{bk.now_local():%d.%m.%Y %H:%M}.")
+    tab_cal, tab_book, tab_hours = st.tabs(
+        ["📆 Календарь", "➕ Записать пациента", "⚙️ Мои часы работы"])
+    with tab_cal:
+        if not schedule:
+            st.info("Чтобы увидеть календарь и открыть онлайн-запись, укажите часы работы "
+                    "на вкладке «⚙️ Мои часы работы».")
+        else:
+            c1, c2 = st.columns([0.4, 0.6])
+            view = c1.radio("Вид", ["День", "Неделя"], horizontal=True, key="cal_view")
+            if "cal_day" not in ss:
+                ss["cal_day"] = bk.now_local().date()
+            day = c2.date_input("Дата", format="DD.MM.YYYY", key="cal_day")
+            if view == "День":
+                render_day(day, schedule)
+            else:
+                render_week(day, schedule)
+    with tab_book:
+        render_doctor_booking("bk", schedule)
+    with tab_hours:
+        render_schedule_editor(schedule)
+
+
+def render_card_appointments(pid: int) -> None:
+    """Блок в карточке пациента: его записи и быстрая запись."""
+    st.subheader("📅 Записи на прием")
+    msg = ss.pop("_bk_msg", None)
+    if msg:
+        st.success(msg)
+    allp = list_patient_appointments(pid, upcoming=False)
+    now_s = bk.to_str(bk.now_local())
+    upcoming = [a for a in allp if a["status"] == bk.BOOKED and a["start_at"] >= now_s]
+    if upcoming:
+        for a in upcoming:
+            render_appt_row(a, f"card_appt_{a['id']}", in_card=True)
+    else:
+        st.write("Будущих записей нет.")
+    past = [a for a in reversed(allp) if a not in upcoming]
+    if past:
+        with st.expander(f"Прошлые и отмененные записи ({len(past)})"):
+            for a in past[:30]:
+                st.write(f"{appt_when(a['start_at'])} · {bk.STATUS_TITLES.get(a['status'], '')}"
+                         + (f" · {a['note']}" if (a["note"] or "").strip() else ""))
+    with st.expander("➕ Записать этого пациента на прием"):
+        render_doctor_booking(f"card{pid}", get_schedule(DID), pid)
 
 
 # --- 12. ВРАЧИ (только для администратора) ---
@@ -2214,7 +2858,8 @@ RESTORE_CONFIRM_WORD = "ВОССТАНОВИТЬ"
 TABLE_TITLES = {
     "doctors": "врачи", "patient_cards": "карточки пациентов", "patients": "визиты",
     "visit_chat": "сообщения чата с ИИ", "clinic_settings": "настройки клиники",
-    "audit_log": "записи журнала",
+    "audit_log": "записи журнала", "doctor_schedule": "расписания врачей",
+    "appointments": "записи на прием",
 }
 
 
@@ -2376,7 +3021,9 @@ if "_open_patient" in ss:
     ss["card_patient"] = ss.pop("_open_patient")
     ss["patient_search"] = ""
 
-if page == PAGE_PATIENTS:
+if page == PAGE_APPTS:
+    page_appointments()
+elif page == PAGE_PATIENTS:
     page_patients()
 elif page == PAGE_DOCTORS and me["is_admin"]:
     page_doctors()
