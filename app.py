@@ -537,9 +537,9 @@ def run_analysis(patient: dict | None, clinical_desc: str, img: Image.Image | No
 st.markdown(
     """
     <style>
-    /* Прячем меню и кнопку Deploy, но оставляем шапку: в ней кнопка
-       раскрытия сайдбара (стрелка) */
-    [data-testid="stToolbar"] {visibility: hidden;}
+    /* Прячем только меню и кнопку Deploy. Весь stToolbar прятать нельзя:
+       в новых версиях Streamlit в нем же кнопка раскрытия сайдбара */
+    [data-testid="stMainMenu"], [data-testid="stAppDeployButton"] {display: none;}
     [data-testid="stDecoration"] {display: none;}
     header[data-testid="stHeader"] {background: transparent;}
     footer {visibility: hidden;}
@@ -652,10 +652,15 @@ def pdf_button(rec: tuple, key: str, **kwargs) -> None:
 with st.sidebar:
     st.image("https://cdn-icons-png.flaticon.com/512/3467/3467830.png", width=80)
     st.title("StomaAI PRO")
-    page = st.radio("Раздел", [PAGE_NEW, PAGE_PATIENTS], key="nav")
     st.write("---")
     if _find_fonts()[0] is None:
         st.caption("⚠️ Шрифт DejaVuSans не найден: кириллица в PDF будет заменена на «?».")
+
+
+# Переключатель разделов в основной части страницы: на узком экране
+# Streamlit сворачивает сайдбар, и меню там легко потерять.
+page = st.radio("Раздел", [PAGE_NEW, PAGE_PATIENTS], key="nav", horizontal=True,
+                label_visibility="collapsed")
 
 
 # --- 9. НОВЫЙ АНАЛИЗ ---
