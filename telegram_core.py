@@ -13,6 +13,10 @@ scripts/telegram_reminders.py, который каждые 10 минут зап�
      номером» отправляет свой номер. Если номер совпал с карточкой, она
      подключается. Telegram дает нажать эту кнопку только со своим номером.
 
+  3. При регистрации в личном кабинете пациент тоже нажимает «Поделиться
+     номером»: так бот узнает его Telegram и присылает код для входа
+     (таблица patient_signups, код отправляет приложение).
+
 Что получает пациент:
   - подтверждение сразу после записи (врачом или самим пациентом);
   - напоминание за день и за 2 часа до приема;
@@ -230,6 +234,19 @@ def _link(conn, is_pg: bool, pid: int, chat_id: str) -> None:
     _q(conn, is_pg, "UPDATE appointments SET tg_confirm_at = ? WHERE patient_id = ? "
        "AND status = ? AND start_at > ? AND tg_confirm_at IS NULL",
        (now, pid, bk.BOOKED, now))
+
+
+def link_chat(conn, is_pg: bool, pid: int, chat_id: str) -> None:
+    """Подключить карточку к чату (телефон уже подтвержден кодом из этого чата)."""
+    _link(conn, is_pg, pid, chat_id)
+
+
+def _signups_by_phone(conn, is_pg: bool, tail: str) -> list[int]:
+    """Заявки на регистрацию с этим номером (таблицу создает приложение)."""
+    if not tail or not _table_columns(conn, is_pg, "patient_signups"):
+        return []
+    rows = _q(conn, is_pg, "SELECT id FROM patient_signups WHERE phone_tail = ?", (tail,), "all")
+    return [int(r[0]) for r in rows or []]
 
 
 def unlink(conn, is_pg: bool, pid: int) -> None:
@@ -591,7 +608,8 @@ def _handle_message(conn, is_pg: bool, token: str, msg: dict, settings: dict) ->
                  + (f" «{_e(settings['name'])}»" if settings.get("name") else "")
                  + ". Он напоминает о записях к врачу.\n\nЧтобы подключиться, нажмите "
                  f"кнопку «{BTN_SHARE}» внизу. Номер должен совпадать с номером "
-                 "в вашей карточке в клинике.", share_keyboard())
+                 "в вашей карточке в клинике или с номером, который вы указали при "
+                 "регистрации в личном кабинете.", share_keyboard())
         return
 
     if contact:
@@ -603,14 +621,25 @@ def _handle_message(conn, is_pg: bool, token: str, msg: dict, settings: dict) ->
         cards = [(pid, name) for pid, name, phone in
                  _q(conn, is_pg, "SELECT id, name, phone FROM patient_cards", fetch="all") or []
                  if tail and phone_tail(phone) == tail]
+        signups = _signups_by_phone(conn, is_pg, tail)
+        for sid in signups:
+            _q(conn, is_pg, "UPDATE patient_signups SET chat_id = ? WHERE id = ?", (chat_id, sid))
+        back = ("\n\n🔐 Входите или регистрируетесь в личном кабинете? Вернитесь на сайт "
+                "и нажмите «Получить код».")
         if not cards:
+            if signups:
+                send(token, chat_id, "✅ <b>Номер подтвержден</b>" + back,
+                     {"remove_keyboard": True})
+                return
             send(token, chat_id, "Не нашли карточку с этим номером. Возможно, в клинике "
-                 f"записан другой номер. {ask_doctor}", {"remove_keyboard": True})
+                 f"записан другой номер. {ask_doctor}\n\nЕсли вы регистрируетесь в личном "
+                 "кабинете, сначала заполните там анкету с этим номером телефона.",
+                 {"remove_keyboard": True})
             return
         for pid, _ in cards:
             _link(conn, is_pg, int(pid), chat_id)
-        send(token, chat_id, _welcome(conn, is_pg, chat_id, [n for _, n in cards], settings),
-             main_keyboard())
+        send(token, chat_id, _welcome(conn, is_pg, chat_id, [n for _, n in cards], settings)
+             + back, main_keyboard())
         return
 
     if text.startswith("/stop"):
