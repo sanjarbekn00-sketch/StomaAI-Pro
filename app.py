@@ -31,6 +31,7 @@ from PIL import Image
 
 import backup_core
 import booking_core as bk
+import telegram_core as tg
 
 # --- 0. НАСТРОЙКИ СТРАНИЦЫ (должно быть первым вызовом st.*) ---
 st.set_page_config(page_title="StomaAI PRO", page_icon="🦷", layout="wide")
@@ -277,6 +278,9 @@ def init_db() -> None:
     # Последняя защита от двойной записи: в одно время у врача одна живая запись
     _run("CREATE UNIQUE INDEX IF NOT EXISTS uq_appt_slot ON appointments (doctor_id, start_at) "
          "WHERE status IN ('booked', 'done', 'no_show')", commit=True)
+    # Колонки для напоминаний в Telegram (см. telegram_core.py)
+    with closing(db_connect()) as conn:
+        tg.ensure_schema(conn, USE_PG)
     _migrate_old_records()
     bootstrap_admin(reset=get_setting("ADMIN_RESET", "").strip().lower() in ("1", "true", "yes", "да"))
 
@@ -344,6 +348,10 @@ AUDIT_ACTIONS = {
     "appt_no_show": "❌ Отметил: пациент не пришел",
     "patient_appt_book": "🙂📅 Пациент записался",
     "patient_appt_cancel": "🙂🚫 Пациент отменил запись",
+    "tg_off": "📵 Отключил Telegram пациента",
+    "tg_settings": "📲 Изменил настройки Telegram",
+    "patient_tg_on": "🙂📲 Пациент подключил Telegram",
+    "patient_tg_off": "🙂📵 Пациент отключил Telegram",
 }
 AUDIT_SHOW_LIMIT = 2000      # сколько последних записей показывать в журнале
 
@@ -982,6 +990,65 @@ def nearest_free_days(did: int, schedule: dict, start: date, lead_minutes: int,
                 found.append((day, n))
         day += timedelta(days=1)
     return found
+
+
+# --- 4c. НАПОМИНАНИЯ В TELEGRAM (логика в telegram_core.py) ---
+# Токен бота задается в Secrets: TELEGRAM_BOT_TOKEN. Без него все про Telegram скрыто.
+TG_TOKEN = (get_setting("TELEGRAM_BOT_TOKEN") or "").strip()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _tg_bot_name(token: str) -> str | None:
+    return tg.bot_username(token)
+
+
+def tg_bot() -> str | None:
+    """Имя бота (без @), если Telegram настроен и токен верный."""
+    return _tg_bot_name(TG_TOKEN) if TG_TOKEN else None
+
+
+def tg_notify(appt_id: int) -> None:
+    """Сразу сообщить пациенту о записи или отмене. Ошибки не мешают работе:
+    если сообщение не ушло, его отправит GitHub Actions при следующем запуске."""
+    if not TG_TOKEN:
+        return
+    try:
+        with closing(db_connect()) as conn:
+            tg.notify_appointment(conn, USE_PG, TG_TOKEN, appt_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def tg_linked(pid: int) -> bool:
+    with closing(db_connect()) as conn:
+        return bool(tg.card_chat(conn, USE_PG, pid))
+
+
+def tg_link_for(pid: int) -> str | None:
+    bot = tg_bot()
+    if not bot:
+        return None
+    with closing(db_connect()) as conn:
+        return tg.link_url(bot, tg.link_code(conn, USE_PG, pid))
+
+
+def tg_unlink(pid: int) -> None:
+    with closing(db_connect()) as conn:
+        tg.unlink(conn, USE_PG, pid)
+
+
+def tg_check() -> None:
+    """Прочитать новые сообщения боту (пациент только что нажал «Старт»)."""
+    try:
+        with closing(db_connect()) as conn:
+            tg.process_updates(conn, USE_PG, TG_TOKEN)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def tg_linked_count() -> int:
+    row = _run("SELECT COUNT(*) FROM patient_cards WHERE tg_chat_id IS NOT NULL", fetch="one")
+    return int(row[0]) if row else 0
 
 
 def appt_when(start_at: str) -> str:
@@ -1768,6 +1835,7 @@ def render_patient_booking(p: dict) -> None:
                     else:
                         log_action("patient_appt_cancel", None, p["id"], p["name"],
                                    f"{a['start_at']}, врач {p['doctor'] or '—'}")
+                        tg_notify(a["id"])
                         ss["_p_bk_msg"] = f"Запись на {appt_when(a['start_at'])} отменена."
                         st.rerun()
             else:
@@ -1814,10 +1882,12 @@ def render_patient_booking(p: dict) -> None:
                 st.warning("Выберите время")
                 return
             try:
-                book_appointment(did, p["id"], choice, schedule["slot"], "patient", note)
+                appt_id = book_appointment(did, p["id"], choice, schedule["slot"], "patient",
+                                           note)
             except bk.BookingError as e:
                 st.warning(str(e))
                 return
+            tg_notify(appt_id)
             log_action("patient_appt_book", None, p["id"], p["name"],
                        f"{bk.to_str(choice)}, врач {p['doctor'] or '—'}")
             for k in ("p_bk_day", "p_bk_note"):
@@ -1825,6 +1895,40 @@ def render_patient_booking(p: dict) -> None:
             ss["_p_bk_msg"] = (f"Вы записаны: {appt_when(bk.to_str(choice))}. "
                                "Если планы изменятся, отмените запись здесь заранее.")
             st.rerun()
+
+
+def render_patient_telegram(p: dict) -> None:
+    """Кабинет пациента: подключить напоминания в Telegram."""
+    if not tg_bot():
+        return
+    st.subheader("📲 Напоминания в Telegram")
+    if ss.pop("_p_tg_msg", None):
+        st.success("Готово! Telegram подключен. Проверьте чат с ботом.")
+    if tg_linked(p["id"]):
+        st.write("✅ Telegram подключен. Бот пришлет подтверждение записи, напоминание "
+                 "за день и за 2 часа до приема и сообщит, если запись отменят.")
+        if st.button("Отключить напоминания", key="p_tg_off"):
+            tg_unlink(p["id"])
+            log_action("patient_tg_off", None, p["id"], p["name"])
+            st.rerun()
+        return
+    st.write("Подключите Telegram, и мы будем напоминать о приеме за день и за 2 часа.")
+    st.markdown("1. Нажмите «Открыть бота»: откроется Telegram.\n"
+                "2. В чате с ботом нажмите **«Старт»** (или «Запустить»).\n"
+                "3. Вернитесь сюда и нажмите «Проверить».")
+    c1, c2 = st.columns(2)
+    c1.link_button("📲 Открыть бота", tg_link_for(p["id"]), type="primary",
+                   use_container_width=True)
+    if c2.button("🔄 Я нажал «Старт», проверить", key="p_tg_check", use_container_width=True):
+        with st.spinner("Проверяем..."):
+            tg_check()
+        if tg_linked(p["id"]):
+            log_action("patient_tg_on", None, p["id"], p["name"])
+            ss["_p_tg_msg"] = True
+            st.rerun()
+        st.warning("Пока не видим подключения. Подождите 10 секунд и нажмите «Проверить» "
+                   "еще раз. Если не получается, ничего страшного: бот подключится сам "
+                   "в течение 10–20 минут.")
 
 
 def patient_portal(p: dict) -> None:
@@ -1844,6 +1948,7 @@ def patient_portal(p: dict) -> None:
         st.write(f"**Анамнез:** {p['anamnesis']}")
 
     render_patient_booking(p)
+    render_patient_telegram(p)
 
     formula = parse_formula(p["dental_formula"])
     if formula:
@@ -2173,6 +2278,33 @@ def render_portal_access(pid: int, p: dict) -> None:
                 st.rerun()
 
 
+def render_card_telegram(pid: int, p: dict) -> None:
+    """Карточка: подключен ли пациент к напоминаниям и ссылка для подключения."""
+    bot = tg_bot()
+    if not bot:
+        return
+    linked = tg_linked(pid)
+    with st.expander("📲 Напоминания в Telegram: " + ("подключены ✅" if linked
+                                                      else "не подключены")):
+        if linked:
+            st.write("Пациент получает подтверждение записи, напоминания за день и за "
+                     "2 часа до приема и сообщения об отмене.")
+            if st.button("Отключить", key=f"tg_off_{pid}"):
+                tg_unlink(pid)
+                audit("tg_off", pid, p["name"])
+                st.rerun()
+            return
+        st.write("Отправьте пациенту эту ссылку (в Telegram, WhatsApp или SMS). Он откроет "
+                 "ее и нажмет «Старт». Ссылка действует 7 дней.")
+        st.code(tg_link_for(pid), language=None)
+        st.caption(f"Или пациент сам находит бота @{bot}, нажимает «Старт» и кнопку "
+                   "«Поделиться номером». Номер должен совпадать с телефоном в карточке. "
+                   "Пациент с открытым кабинетом может подключиться и там.")
+        if st.button("🔄 Проверить подключение", key=f"tg_check_{pid}"):
+            tg_check()
+            st.rerun()
+
+
 def render_card(pid: int) -> None:
     p = get_patient(pid, DID)
     if not p:
@@ -2264,6 +2396,7 @@ def render_card(pid: int) -> None:
 
     st.divider()
     render_portal_access(pid, p)
+    render_card_telegram(pid, p)
 
     st.divider()
     with st.expander("🗑 Удалить пациента"):
@@ -2360,10 +2493,11 @@ def flash_booking(text: str) -> None:
 
 def do_book(pid: int, pname: str, start: datetime, minutes: int, note: str) -> bool:
     try:
-        book_appointment(DID, pid, start, minutes, "doctor", note)
+        appt_id = book_appointment(DID, pid, start, minutes, "doctor", note)
     except bk.BookingError as e:
         st.warning(str(e))
         return False
+    tg_notify(appt_id)
     audit("appt_book", pid, pname, f"{bk.to_str(start)}, {minutes} мин")
     flash_booking(f"{pname} записан(а): {appt_when(bk.to_str(start))}.")
     return True
@@ -2459,6 +2593,7 @@ def render_appt_row(a: dict, key: str, in_card: bool = False) -> None:
             if b3.button("🚫 Отменить", key=f"{key}_cancel"):
                 set_appt_status(a["id"], DID, bk.CANCELLED)
                 audit("appt_cancel", a["patient_id"], pname, a["start_at"])
+                tg_notify(a["id"])
                 st.rerun()
         elif a["status"] in (bk.DONE, bk.NO_SHOW):
             if c2.button("↩️ Вернуть «Записан»", key=f"{key}_undo"):
@@ -2851,6 +2986,49 @@ def page_clinic() -> None:
         file_name="Protocol_example.pdf",
         mime="application/pdf",
     )
+
+    st.divider()
+    render_telegram_settings()
+
+
+def render_telegram_settings() -> None:
+    st.subheader("📲 Напоминания в Telegram")
+    if not TG_TOKEN:
+        st.info("Telegram не подключен. Добавьте токен бота в Settings → Secrets строкой "
+                "TELEGRAM_BOT_TOKEN = \"...\" и тот же токен в GitHub (Settings → Secrets "
+                "and variables → Actions). Подробно в README, раздел «Напоминания в Telegram».")
+        return
+    bot = tg_bot()
+    if not bot:
+        st.error("Telegram не принял TELEGRAM_BOT_TOKEN (или нет связи). Проверьте токен "
+                 "в Secrets: его можно заново получить у @BotFather командой /token.")
+        return
+    st.success(f"Бот @{bot} работает. Подключено пациентов: {tg_linked_count()}.")
+    st.caption("Подтверждения и отмены уходят сразу. Напоминания за день и за 2 часа и "
+               "приглашения на осмотр отправляет GitHub Actions каждые 10 минут: для этого "
+               "в GitHub должны быть секреты DATABASE_URL и TELEGRAM_BOT_TOKEN.")
+    with closing(db_connect()) as conn:
+        settings = tg.get_settings(conn, USE_PG)
+    months_now = tg.prophy_months(settings)
+    with st.form("tg_form"):
+        app_url = st.text_input(
+            "Адрес приложения (ссылка в сообщениях, чтобы пациент мог записаться или "
+            "отменить запись)", settings.get(tg.KEY_APP_URL, ""), max_chars=200,
+            placeholder="https://stomaai-pro.streamlit.app")
+        months = st.selectbox(
+            "Приглашать на профосмотр", tg.PROPHY_CHOICES,
+            index=tg.PROPHY_CHOICES.index(months_now),
+            format_func=lambda m: "не приглашать" if m == 0 else f"раз в {m} мес. после визита")
+        if st.form_submit_button("💾 Сохранить"):
+            url = app_url.strip()
+            if url and not url.startswith(("https://", "http://")):
+                st.warning("Адрес должен начинаться с https://")
+            else:
+                with closing(db_connect()) as conn:
+                    tg.set_setting(conn, USE_PG, tg.KEY_APP_URL, url)
+                    tg.set_setting(conn, USE_PG, tg.KEY_PROPHY, str(months))
+                audit("tg_settings", details=f"осмотр: {months} мес.")
+                st.success("Сохранено")
 
 
 # --- 12c. РЕЗЕРВНЫЕ КОПИИ И ЖУРНАЛ (только для администратора) ---
