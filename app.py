@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+import secrets
 import sqlite3
 import time
 from contextlib import closing
@@ -130,6 +131,8 @@ def _run(sql: str, params: tuple = (), fetch: str | None = None, commit: bool = 
 # (portal_login и portal_hash остались от входа по паролю и сейчас не используются)
 PORTAL_COLUMNS = (("portal_login", "TEXT"), ("portal_hash", "TEXT"),
                   ("portal_active", "INTEGER DEFAULT 0"))
+# Врачи: специальность и телефон из заявки, pending = 1 пока админ не одобрил заявку
+DOCTOR_COLUMNS = (("specialty", "TEXT"), ("phone", "TEXT"), ("pending", "INTEGER DEFAULT 0"))
 
 
 @st.cache_resource(show_spinner=False)
@@ -233,7 +236,38 @@ def init_db() -> None:
            )""",
         commit=True,
     )
+    # Регистрация пациента: заявка живет, пока он не подтвердит телефон кодом.
+    # chat_id появляется, когда пациент поделился номером с ботом Telegram.
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS patient_signups (
+               id {id_col},
+               phone_tail TEXT NOT NULL,
+               phone TEXT NOT NULL,
+               name TEXT NOT NULL,
+               birth_year INTEGER,
+               doctor_id BIGINT NOT NULL,
+               chat_id TEXT,
+               created TEXT NOT NULL
+           )""",
+        commit=True,
+    )
+    # Одноразовые коды входа пациента (из Telegram или выданные врачом).
+    # Сам код не храним, только хэш. Время: секунды Unix.
+    _run(
+        """CREATE TABLE IF NOT EXISTS patient_codes (
+               phone_tail TEXT PRIMARY KEY,
+               code_hash TEXT NOT NULL,
+               expires BIGINT NOT NULL,
+               tries INTEGER NOT NULL DEFAULT 0,
+               sent_at BIGINT NOT NULL DEFAULT 0,
+               sends INTEGER NOT NULL DEFAULT 0,
+               window_start BIGINT NOT NULL DEFAULT 0
+           )""",
+        commit=True,
+    )
     if USE_PG:
+        for col, typ in DOCTOR_COLUMNS:
+            _run(f"ALTER TABLE doctors ADD COLUMN IF NOT EXISTS {col} {typ}", commit=True)
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS complaint TEXT", commit=True)
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS patient_id BIGINT", commit=True)
         _run("ALTER TABLE patient_cards ADD COLUMN IF NOT EXISTS doctor_id BIGINT", commit=True)
@@ -252,6 +286,8 @@ def init_db() -> None:
         _run("ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE doctor_schedule ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE appointments ENABLE ROW LEVEL SECURITY", commit=True)
+        _run("ALTER TABLE patient_signups ENABLE ROW LEVEL SECURITY", commit=True)
+        _run("ALTER TABLE patient_codes ENABLE ROW LEVEL SECURITY", commit=True)
     else:
         cols = {row[1] for row in _run("PRAGMA table_info(patients)", fetch="all")}
         if "complaint" not in cols:
@@ -268,6 +304,10 @@ def init_db() -> None:
             _run("ALTER TABLE patients ADD COLUMN doctor_note TEXT", commit=True)
         if "image" not in cols:
             _run("ALTER TABLE patients ADD COLUMN image TEXT", commit=True)
+        doc_cols = {row[1] for row in _run("PRAGMA table_info(doctors)", fetch="all")}
+        for col, typ in DOCTOR_COLUMNS:
+            if col not in doc_cols:
+                _run(f"ALTER TABLE doctors ADD COLUMN {col} {typ}", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_visits_patient ON patients (patient_id)", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_cards_doctor ON patient_cards (doctor_id)", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_chat_visit ON visit_chat (visit_id)", commit=True)
@@ -352,6 +392,12 @@ AUDIT_ACTIONS = {
     "tg_settings": "📲 Изменил настройки Telegram",
     "patient_tg_on": "🙂📲 Пациент подключил Telegram",
     "patient_tg_off": "🙂📵 Пациент отключил Telegram",
+    "patient_register": "🙂📝 Пациент зарегистрировался",
+    "portal_code": "🔢 Выдал пациенту код входа",
+    "doctor_signup": "📝 Заявка врача на регистрацию",
+    "doctor_approve": "✅ Одобрил заявку врача",
+    "doctor_reject": "🚫 Отклонил заявку врача",
+    "patient_login_settings": "🙂⚙️ Изменил способы входа пациентов",
 }
 AUDIT_SHOW_LIMIT = 2000      # сколько последних записей показывать в журнале
 
@@ -686,12 +732,15 @@ def normalize_username(username: str) -> str:
     return username.strip().lower()
 
 
-def create_doctor(username: str, full_name: str, password: str, is_admin: bool = False) -> int:
+def create_doctor(username: str, full_name: str, password: str, is_admin: bool = False,
+                  specialty: str = "", phone: str = "", pending: bool = False) -> int:
+    """pending=True: заявка врача с экрана входа. Войти он сможет после одобрения админом."""
     row = _run(
-        "INSERT INTO doctors (username, full_name, password_hash, is_admin, active, created) "
-        "VALUES (?, ?, ?, ?, 1, ?) RETURNING id",
+        "INSERT INTO doctors (username, full_name, password_hash, is_admin, active, created, "
+        "specialty, phone, pending) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         (normalize_username(username), full_name, hash_password(password),
-         1 if is_admin else 0, _now()),
+         1 if is_admin else 0, 0 if pending else 1, _now(), specialty, phone,
+         1 if pending else 0),
         fetch="one",
         commit=True,
     )
@@ -703,10 +752,12 @@ def get_doctor(did: int) -> dict | None:
     return dict(zip(DOCTOR_FIELDS, row)) if row else None
 
 
-def authenticate(username: str, password: str) -> dict | None:
-    """Врач, если логин и пароль верны и учетная запись активна."""
+def check_doctor_login(username: str, password: str) -> tuple[dict | None, str]:
+    """(врач, "ok"), либо (None, "bad" | "pending" | "off").
+    "pending" и "off" сообщаем только при верном пароле, поэтому чужие логины не угадать."""
     row = _run(
-        f"SELECT {', '.join(DOCTOR_FIELDS)}, password_hash FROM doctors WHERE username = ?",
+        f"SELECT {', '.join(DOCTOR_FIELDS)}, COALESCE(pending, 0), password_hash "
+        "FROM doctors WHERE username = ?",
         (normalize_username(username),),
         fetch="one",
     )
@@ -714,23 +765,67 @@ def authenticate(username: str, password: str) -> dict | None:
         # Считаем хэш и для несуществующего логина, чтобы по времени ответа
         # нельзя было угадать, какие логины есть в системе.
         hash_password(password)
-        return None
+        return None, "bad"
     if not verify_password(password, row[-1]):
-        return None
-    doctor = dict(zip(DOCTOR_FIELDS, row[:-1]))
-    return doctor if doctor["active"] else None
+        return None, "bad"
+    doctor = dict(zip(DOCTOR_FIELDS, row[:-2]))
+    if row[-2]:
+        return None, "pending"
+    return (doctor, "ok") if doctor["active"] else (None, "off")
+
+
+def authenticate(username: str, password: str) -> dict | None:
+    """Врач, если логин и пароль верны и учетная запись активна."""
+    return check_doctor_login(username, password)[0]
 
 
 def list_doctors() -> list[dict]:
+    """Врачи с учетной записью (заявки на проверке сюда не входят)."""
     rows = _run(
-        """SELECT d.id, d.username, d.full_name, d.is_admin, d.active, d.created, COUNT(c.id)
+        """SELECT d.id, d.username, d.full_name, d.is_admin, d.active, d.created,
+                  d.specialty, d.phone, COUNT(c.id)
            FROM doctors d LEFT JOIN patient_cards c ON c.doctor_id = d.id
-           GROUP BY d.id, d.username, d.full_name, d.is_admin, d.active, d.created
+           WHERE COALESCE(d.pending, 0) = 0
+           GROUP BY d.id, d.username, d.full_name, d.is_admin, d.active, d.created,
+                    d.specialty, d.phone
            ORDER BY d.id""",
         fetch="all",
     )
-    keys = DOCTOR_FIELDS + ("created", "patients")
+    keys = DOCTOR_FIELDS + ("created", "specialty", "phone", "patients")
     return [dict(zip(keys, r)) for r in rows]
+
+
+# Заявки врачей с экрана входа
+MAX_PENDING_DOCTORS = 30     # больше заявок сразу не принимаем (защита от спама)
+
+
+def list_pending_doctors() -> list[dict]:
+    rows = _run("SELECT id, username, full_name, specialty, phone, created FROM doctors "
+                "WHERE COALESCE(pending, 0) = 1 ORDER BY id", fetch="all") or []
+    return [dict(zip(("id", "username", "full_name", "specialty", "phone", "created"), r))
+            for r in rows]
+
+
+def pending_doctors_count() -> int:
+    row = _run("SELECT COUNT(*) FROM doctors WHERE COALESCE(pending, 0) = 1", fetch="one")
+    return int(row[0]) if row else 0
+
+
+def approve_doctor(did: int) -> None:
+    _run("UPDATE doctors SET pending = 0, active = 1 WHERE id = ? AND pending = 1", (did,),
+         commit=True)
+
+
+def reject_doctor(did: int) -> None:
+    """Отклоненная заявка удаляется: пациентов у такого врача еще нет."""
+    _run("DELETE FROM doctors WHERE id = ? AND pending = 1", (did,), commit=True)
+
+
+def list_bookable_doctors() -> list[dict]:
+    """Врачи, которых пациент может выбрать при регистрации."""
+    rows = _run("SELECT id, full_name, specialty FROM doctors WHERE active = 1 "
+                "AND COALESCE(pending, 0) = 0 ORDER BY full_name", fetch="all") or []
+    return [dict(zip(("id", "full_name", "specialty"), r)) for r in rows]
 
 
 def username_taken(username: str) -> bool:
@@ -790,12 +885,14 @@ def open_patient_portal(pid: int, did: int) -> str | None:
     p = get_patient(pid, did)
     if not p:
         return "Пациент не найден"
-    if len(phone_login(p["phone"])) < 7:
-        return "Сначала укажите в карточке полный номер телефона"
-    if len(name_words(p["name"])) < 2:
-        return "Укажите в карточке имя и фамилию полностью (не инициалы): по ним пациент входит"
-    if PATIENT_LOGIN_NEEDS_YEAR and not p["birth_year"]:
-        return "Укажите в карточке год рождения: он нужен для входа пациента"
+    if not tg.phone_tail(p["phone"]):
+        return "Сначала укажите в карточке полный номер телефона: по нему пациент входит"
+    if name_login_enabled():
+        if len(name_words(p["name"])) < 2:
+            return ("Укажите в карточке имя и фамилию полностью (не инициалы): по ним "
+                    "пациент может войти без Telegram")
+        if PATIENT_LOGIN_NEEDS_YEAR and not p["birth_year"]:
+            return "Укажите в карточке год рождения: он нужен для входа пациента без Telegram"
     _run("UPDATE patient_cards SET portal_active = 1 WHERE id = ? AND doctor_id = ?",
          (pid, did), commit=True)
     return None
@@ -878,6 +975,185 @@ def get_portal_patient(pid: int) -> dict | None:
     keys = ("id", "name", "birth_year", "phone", "anamnesis", "dental_formula", "doctor", "login",
             "doctor_id", "doctor_active")
     return dict(zip(keys, row)) if row else None
+
+
+# --- Вход и регистрация пациента по одноразовому коду ---
+# Код приходит в Telegram от бота клиники (SMS в Узбекистане платные) или его
+# выдает врач в карточке, если у пациента нет Telegram. Телефон сравниваем
+# по последним 9 цифрам, как бот (tg.phone_tail).
+CODE_DIGITS = 6
+TG_CODE_MINUTES = 10           # сколько действует код из Telegram
+DOCTOR_CODE_MINUTES = 30       # и код, который выдал врач
+CODE_MAX_TRIES = 5             # неверных попыток на один код, потом нужен новый
+CODE_RESEND_SECONDS = 60       # новый код в Telegram не чаще раза в минуту
+CODE_MAX_SENDS_PER_HOUR = 5    # и не больше 5 в час на один номер
+SIGNUP_KEEP_HOURS = 24         # неподтвержденная заявка пациента удаляется через сутки
+KEY_NAME_LOGIN = "patient_name_login"   # вход по имени и году рождения (без кода)
+
+
+def name_login_enabled() -> bool:
+    """Разрешен ли старый вход пациента: телефон + имя + год рождения, без кода."""
+    row = _run("SELECT value FROM clinic_settings WHERE key = ?", (KEY_NAME_LOGIN,),
+               fetch="one")
+    return (row[0] if row and row[0] is not None else "1") == "1"
+
+
+def set_name_login(enabled: bool) -> None:
+    _run("INSERT INTO clinic_settings (key, value) VALUES (?, ?) "
+         "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+         (KEY_NAME_LOGIN, "1" if enabled else "0"), commit=True)
+
+
+CARD_PHONE_FIELDS = ("id", "name", "birth_year", "phone", "doctor_id", "portal_active",
+                     "tg_chat_id")
+
+
+def cards_by_phone(tail: str, portal_only: bool = False) -> list[dict]:
+    if not tail:
+        return []
+    rows = _run(f"SELECT {', '.join(CARD_PHONE_FIELDS)} FROM patient_cards ORDER BY id",
+                fetch="all") or []
+    cards = [dict(zip(CARD_PHONE_FIELDS, r)) for r in rows if tg.phone_tail(r[3]) == tail]
+    return [c for c in cards if c["portal_active"]] if portal_only else cards
+
+
+SIGNUP_FIELDS = ("id", "phone_tail", "phone", "name", "birth_year", "doctor_id", "chat_id")
+
+
+def get_signup(sid: int | None) -> dict | None:
+    if not sid:
+        return None
+    row = _run(f"SELECT {', '.join(SIGNUP_FIELDS)} FROM patient_signups WHERE id = ?", (sid,),
+               fetch="one")
+    return dict(zip(SIGNUP_FIELDS, row)) if row else None
+
+
+def create_signup(phone: str, name: str, birth_year: int | None, did: int) -> int:
+    tail = tg.phone_tail(phone)
+    old = bk.to_str(bk.now_local() - timedelta(hours=SIGNUP_KEEP_HOURS))
+    _run("DELETE FROM patient_signups WHERE created < ? OR (phone_tail = ? AND doctor_id = ?)",
+         (old, tail, did), commit=True)
+    row = _run("INSERT INTO patient_signups (phone_tail, phone, name, birth_year, doctor_id, "
+               "created) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+               (tail, phone.strip(), name.strip(), birth_year, did, _now()),
+               fetch="one", commit=True)
+    return int(row[0])
+
+
+def chats_for_phone(tail: str, sid: int | None = None) -> list[str]:
+    """Чаты Telegram, которым можно отправить код: телефон уже связан с ботом
+    через карточку или пациент только что поделился номером при регистрации."""
+    chats = [c["tg_chat_id"] for c in cards_by_phone(tail) if c["tg_chat_id"]]
+    signup = get_signup(sid)
+    if signup and signup["phone_tail"] == tail and signup["chat_id"]:
+        chats.append(signup["chat_id"])
+    return list(dict.fromkeys(chats))
+
+
+def issue_code(tail: str, minutes: int) -> str:
+    """Новый код для номера (старый перестает действовать)."""
+    code = f"{secrets.randbelow(10 ** CODE_DIGITS):0{CODE_DIGITS}d}"
+    _run("INSERT INTO patient_codes (phone_tail, code_hash, expires, tries) VALUES (?, ?, ?, 0) "
+         "ON CONFLICT (phone_tail) DO UPDATE SET code_hash = excluded.code_hash, "
+         "expires = excluded.expires, tries = 0",
+         (tail, hash_password(code), int(time.time()) + minutes * 60), commit=True)
+    return code
+
+
+def code_send_wait(tail: str) -> int:
+    """Сколько секунд ждать до следующей отправки кода в Telegram (0 = можно)."""
+    row = _run("SELECT sent_at, sends, window_start FROM patient_codes WHERE phone_tail = ?",
+               (tail,), fetch="one")
+    if not row:
+        return 0
+    now = int(time.time())
+    sent_at, sends, window_start = (int(x or 0) for x in row)
+    waits = [sent_at + CODE_RESEND_SECONDS - now]
+    if sends >= CODE_MAX_SENDS_PER_HOUR:
+        waits.append(window_start + 3600 - now)
+    return max(0, *waits)
+
+
+def _mark_code_sent(tail: str) -> None:
+    now = int(time.time())
+    row = _run("SELECT sends, window_start FROM patient_codes WHERE phone_tail = ?", (tail,),
+               fetch="one")
+    sends, start = (int(row[0] or 0), int(row[1] or 0)) if row else (0, 0)
+    if now - start >= 3600:
+        sends, start = 0, now
+    _run("UPDATE patient_codes SET sent_at = ?, sends = ?, window_start = ? WHERE phone_tail = ?",
+         (now, sends + 1, start, tail), commit=True)
+
+
+def send_tg_code(tail: str, sid: int | None = None) -> tuple[str, int]:
+    """Отправить код в Telegram. ("sent", 0) | ("no_chat", 0) | ("wait", сек) | ("error", 0)."""
+    if not TG_TOKEN:
+        return "no_chat", 0
+    chats = chats_for_phone(tail, sid)
+    if not chats:
+        return "no_chat", 0
+    wait = code_send_wait(tail)
+    if wait:
+        return "wait", wait
+    code = issue_code(tail, TG_CODE_MINUTES)
+    clinic = get_clinic().get("name")
+    text = (f"🔐 Код для входа в личный кабинет{f' ({html.escape(clinic)})' if clinic else ''}:"
+            f"\n\n<b>{code}</b>\n\nКод действует {TG_CODE_MINUTES} минут. Никому его не "
+            "сообщайте, даже сотрудникам клиники. Если вы не входили в кабинет, просто "
+            "не обращайте внимания на это сообщение.")
+    sent = False
+    for chat in chats:
+        try:
+            tg.send(TG_TOKEN, chat, text)
+            sent = True
+        except tg.TelegramError:
+            pass
+    _mark_code_sent(tail)
+    return ("sent", 0) if sent else ("error", 0)
+
+
+def check_code(tail: str, code: str) -> tuple[bool, str]:
+    """Проверить код. (True, "") или (False, понятная причина)."""
+    code = re.sub(r"\D", "", code or "")
+    row = _run("SELECT code_hash, expires, tries FROM patient_codes WHERE phone_tail = ?",
+               (tail,), fetch="one")
+    if not row or not row[0] or int(row[1]) < time.time():
+        return False, "Код устарел или еще не был отправлен. Получите новый код."
+    if int(row[2]) >= CODE_MAX_TRIES:
+        return False, "Слишком много неверных попыток. Получите новый код."
+    if len(code) == CODE_DIGITS and verify_password(code, row[0]):
+        _run("UPDATE patient_codes SET code_hash = '', expires = 0, tries = 0 "
+             "WHERE phone_tail = ?", (tail,), commit=True)
+        return True, ""
+    _run("UPDATE patient_codes SET tries = tries + 1 WHERE phone_tail = ?", (tail,), commit=True)
+    left = CODE_MAX_TRIES - int(row[2]) - 1
+    return False, (f"Неверный код. Осталось попыток: {left}." if left
+                   else "Неверный код. Попытки закончились, получите новый код.")
+
+
+def finish_signup(signup: dict) -> tuple[int, bool]:
+    """Подтвержденная регистрация: привязать к карточке, которую уже завел врач
+    (тот же телефон и имя), или создать новую. Возвращает (id карточки, нашли ли старую)."""
+    did, tail = signup["doctor_id"], signup["phone_tail"]
+    same = [c for c in cards_by_phone(tail)
+            if c["doctor_id"] == did and names_match(signup["name"], c["name"])]
+    if same:
+        pid, found = int(same[0]["id"]), True
+        _run("UPDATE patient_cards SET portal_active = 1, birth_year = COALESCE(birth_year, ?) "
+             "WHERE id = ?", (signup["birth_year"], pid), commit=True)
+    else:
+        pid, found = create_patient(did, signup["name"], signup["birth_year"], signup["phone"]), False
+        _run("UPDATE patient_cards SET portal_active = 1 WHERE id = ?", (pid,), commit=True)
+    # Telegram сразу подключаем к карточке: будут приходить напоминания о записях
+    chats = chats_for_phone(tail, signup["id"])
+    if chats and not tg_linked(pid):
+        try:
+            with closing(db_connect()) as conn:
+                tg.link_chat(conn, USE_PG, pid, chats[0])
+        except Exception:  # noqa: BLE001
+            pass
+    _run("DELETE FROM patient_signups WHERE id = ?", (signup["id"],), commit=True)
+    return pid, found
 
 
 def list_portal_visits(pid: int) -> list[tuple]:
@@ -1762,45 +2038,306 @@ def login_screen() -> None:
 
     tab_doc, tab_pat = st.tabs(["👨‍⚕️ Я врач", "🙂 Я пациент"])
     with tab_doc:
-        with st.form("login"):
-            username = st.text_input("Логин")
-            password = st.text_input("Пароль", type="password")
-            submitted = st.form_submit_button("Войти", type="primary")
-        if submitted:
-            doctor = authenticate(username, password)
-            if doctor:
-                log_action("login", doctor)
-                ss.clear()
-                ss["doctor_id"] = doctor["id"]
-                st.rerun()
-            log_action("login_failed", details=f"логин «{username.strip()[:40]}»")
-            failed("Неверный логин или пароль, либо учетная запись отключена.")
+        if choose_mode("doc_mode") == MODE_LOGIN:
+            doctor_login_form(failed)
+        else:
+            doctor_signup_form()
     with tab_pat:
-        st.caption("Введите данные так, как они записаны у вашего врача. "
-                   "Если войти не получается, попросите врача открыть вам кабинет.")
-        with st.form("login_patient"):
-            phone = st.text_input("Телефон", value="+998 ", placeholder="+998 90 123 45 67")
-            full_name = st.text_input("Имя и фамилия", placeholder="например, Азиз Каримов")
-            p_year = (year_input("Год рождения", None, "p_year")
-                      if PATIENT_LOGIN_NEEDS_YEAR else None)
-            p_submitted = st.form_submit_button("Войти", type="primary")
-        if p_submitted:
-            wait = patient_login_locked(phone)
-            if wait:
-                st.error(f"Слишком много неудачных попыток для этого номера. Попробуйте "
-                         f"через {wait // 60 + 1} мин.")
-            else:
-                pid = authenticate_patient(phone, full_name, p_year)
-                if pid:
-                    log_action("patient_login", None, pid,
-                               (get_portal_patient(pid) or {}).get("name"))
-                    ss.clear()
-                    ss["patient_id"] = pid
-                    st.rerun()
-                log_action("login_failed", details="кабинет пациента")
-                failed("Данные не совпали или кабинет закрыт. Проверьте телефон, имя и "
-                       "фамилию" + (" и год рождения" if PATIENT_LOGIN_NEEDS_YEAR else "")
-                       + " или обратитесь к врачу.")
+        patient_auth(failed)
+
+
+MODE_LOGIN = "🔓 Войти"
+MODE_SIGNUP = "📝 Регистрация"
+
+
+def choose_mode(key: str) -> str:
+    """Переключатель «Войти / Регистрация» в виде двух кнопок."""
+    options = [MODE_LOGIN, MODE_SIGNUP]
+    if hasattr(st, "segmented_control"):
+        value = st.segmented_control("Действие", options, default=MODE_LOGIN, key=key,
+                                     label_visibility="collapsed")
+        return value or MODE_LOGIN
+    return st.radio("Действие", options, horizontal=True, key=key,
+                    label_visibility="collapsed")
+
+
+def doctor_login_form(failed) -> None:
+    with st.form("login"):
+        username = st.text_input("Логин")
+        password = st.text_input("Пароль", type="password")
+        submitted = st.form_submit_button("Войти", type="primary")
+    if submitted:
+        doctor, why = check_doctor_login(username, password)
+        if doctor:
+            log_action("login", doctor)
+            ss.clear()
+            ss["doctor_id"] = doctor["id"]
+            st.rerun()
+        if why == "pending":
+            st.info("⏳ Ваша заявка еще на проверке у администратора клиники. Войти можно "
+                    "будет сразу после одобрения.")
+            return
+        log_action("login_failed", details=f"логин «{username.strip()[:40]}»")
+        failed("Неверный логин или пароль, либо учетная запись отключена.")
+
+
+def doctor_signup_form() -> None:
+    done = ss.get("doc_signup_done")
+    if done:
+        st.success(f"✅ Заявка отправлена. Администратор клиники проверит ее. После "
+                   f"одобрения нажмите «{MODE_LOGIN}» и введите логин «{done}» и свой пароль.")
+        return
+    st.caption("Заполните заявку. Администратор клиники проверит ее, и после одобрения "
+               "вы сможете войти со своим логином и паролем.")
+    with st.form("doc_signup"):
+        full_name = st.text_input("ФИО *", max_chars=80,
+                                  placeholder="например, Каримов Азиз Бахромович")
+        c1, c2 = st.columns(2)
+        specialty = c1.text_input("Специальность *", max_chars=60,
+                                  placeholder="например, терапевт, ортопед")
+        phone = c2.text_input("Телефон *", value="+998 ", max_chars=30)
+        c3, c4 = st.columns(2)
+        username = c3.text_input("Придумайте логин * (латиница, цифры, . _ -)", max_chars=32)
+        password = c4.text_input(f"Пароль * (не короче {MIN_PASSWORD_LEN})", type="password")
+        password2 = c4.text_input("Пароль еще раз *", type="password")
+        submitted = st.form_submit_button("Отправить заявку", type="primary")
+    if not submitted:
+        return
+    login = normalize_username(username)
+    if len(name_words(full_name)) < 2:
+        st.warning("Введите фамилию и имя полностью")
+    elif not specialty.strip():
+        st.warning("Укажите специальность")
+    elif not tg.phone_tail(phone):
+        st.warning("Введите телефон полностью, например +998 90 123 45 67")
+    elif not USERNAME_RE.fullmatch(login):
+        st.warning("Логин: от 3 до 32 символов, латинские буквы, цифры, точка, _ или -")
+    elif len(password) < MIN_PASSWORD_LEN:
+        st.warning(f"Пароль короче {MIN_PASSWORD_LEN} символов")
+    elif password != password2:
+        st.warning("Пароли не совпадают")
+    elif username_taken(login):
+        st.warning("Такой логин уже занят, придумайте другой")
+    elif pending_doctors_count() >= MAX_PENDING_DOCTORS:
+        st.warning("Сейчас слишком много заявок на проверке. Позвоните в клинику.")
+    else:
+        create_doctor(login, full_name.strip(), password, specialty=specialty.strip(),
+                      phone=phone.strip(), pending=True)
+        log_action("doctor_signup", details=f"{full_name.strip()} ({login}), "
+                                            f"{specialty.strip()}")
+        ss["doc_signup_done"] = login
+        st.rerun()
+
+
+def patient_auth(failed) -> None:
+    """Вкладка «Я пациент»: вход и регистрация по коду из Telegram."""
+    if ss.get("pa_pick"):
+        patient_pick()
+    elif ss.get("pa"):
+        patient_code_step(ss["pa"], failed)
+    elif choose_mode("p_mode") == MODE_LOGIN:
+        patient_login_form(failed)
+    else:
+        patient_signup_form()
+
+
+def enter_portal(pid: int, how: str = "") -> None:
+    log_action("patient_login", None, pid, (get_portal_patient(pid) or {}).get("name"), how)
+    ss.clear()
+    ss["patient_id"] = pid
+    st.rerun()
+
+
+def start_code_step(mode: str, phone: str, tail: str, sid: int | None) -> None:
+    ss["pa"] = {"mode": mode, "phone": phone.strip(), "tail": tail, "sid": sid}
+    ss.pop("pa_checked", None)
+    ss["pa_status"] = send_tg_code(tail, sid)
+    st.rerun()
+
+
+def patient_login_form(failed) -> None:
+    st.caption("Введите номер телефона. Код для входа придет в Telegram от бота клиники.")
+    with st.form("p_login_phone"):
+        phone = st.text_input("Телефон", value="+998 ", placeholder="+998 90 123 45 67")
+        submitted = st.form_submit_button("Получить код", type="primary")
+    if submitted:
+        tail = tg.phone_tail(phone)
+        if not tail:
+            st.warning("Введите номер полностью, например +998 90 123 45 67")
+        elif not cards_by_phone(tail, portal_only=True):
+            st.warning(f"Кабинет с этим номером не найден. Если вы у нас впервые, нажмите "
+                       f"«{MODE_SIGNUP}». Если врач уже завел вам карточку, регистрация "
+                       "просто привяжет вас к ней.")
+        else:
+            start_code_step("login", phone, tail, None)
+    st.caption(f"Нет Telegram? Попросите врача выдать вам код для входа (он действует "
+               f"{DOCTOR_CODE_MINUTES} минут): введите номер, нажмите «Получить код» "
+               "и введите код от врача.")
+    if name_login_enabled():
+        with st.expander("Войти без кода: по имени и году рождения"):
+            patient_name_login(failed)
+
+
+def patient_name_login(failed) -> None:
+    """Старый вход без кода: телефон + имя и фамилия + год рождения."""
+    st.caption("Введите данные так, как они записаны у вашего врача.")
+    with st.form("login_patient"):
+        phone = st.text_input("Телефон", value="+998 ", placeholder="+998 90 123 45 67")
+        full_name = st.text_input("Имя и фамилия", placeholder="например, Азиз Каримов")
+        p_year = (year_input("Год рождения", None, "p_year")
+                  if PATIENT_LOGIN_NEEDS_YEAR else None)
+        p_submitted = st.form_submit_button("Войти")
+    if p_submitted:
+        wait = patient_login_locked(phone)
+        if wait:
+            st.error(f"Слишком много неудачных попыток для этого номера. Попробуйте "
+                     f"через {wait // 60 + 1} мин.")
+            return
+        pid = authenticate_patient(phone, full_name, p_year)
+        if pid:
+            enter_portal(pid, "по имени и году рождения")
+        log_action("login_failed", details="кабинет пациента")
+        failed("Данные не совпали или кабинет закрыт. Проверьте телефон, имя и "
+               "фамилию" + (" и год рождения" if PATIENT_LOGIN_NEEDS_YEAR else "")
+               + " или обратитесь к врачу.")
+
+
+def patient_signup_form() -> None:
+    if not tg_bot():
+        st.info("Регистрация на сайте пока недоступна: клиника еще не подключила "
+                "Telegram-бота. Попросите врача завести вам карточку и открыть кабинет.")
+        return
+    doctors = list_bookable_doctors()
+    if not doctors:
+        st.info("Пока нет врачей, к которым можно записаться. Позвоните в клинику.")
+        return
+    names = {d["id"]: d["full_name"] + (f" · {d['specialty']}" if d["specialty"] else "")
+             for d in doctors}
+    st.caption("Заполните анкету. Номер телефона подтвердим кодом в Telegram, "
+               "пароль придумывать не нужно.")
+    with st.form("p_signup"):
+        full_name = st.text_input("Фамилия, имя и отчество *", max_chars=80,
+                                  placeholder="например, Каримов Азиз Бахромович")
+        phone = st.text_input("Телефон *", value="+998 ", placeholder="+998 90 123 45 67")
+        year = year_input("Год рождения *", None, "su_year")
+        did = st.selectbox("Ваш врач *", list(names), index=None, format_func=names.get,
+                           placeholder="выберите врача")
+        st.caption("Если врач уже завел вам карточку, укажите имя и телефон так же, как "
+                   "у врача: тогда вы увидите в кабинете свои прошлые визиты.")
+        submitted = st.form_submit_button("Получить код", type="primary")
+    if not submitted:
+        return
+    tail = tg.phone_tail(phone)
+    missing = [label for label, bad in (
+        ("фамилию и имя полностью", len(name_words(full_name)) < 2),
+        ("телефон полностью", not tail),
+        ("год рождения", not year),
+        ("врача", not did),
+    ) if bad]
+    if missing:
+        st.warning("Заполните, пожалуйста: " + ", ".join(missing) + ".")
+        return
+    sid = create_signup(phone, " ".join(full_name.split()), int(year), int(did))
+    start_code_step("register", phone, tail, sid)
+
+
+def patient_code_step(pa: dict, failed) -> None:
+    """Второй шаг входа и регистрации: получить код в Telegram и ввести его."""
+    tail, sid = pa["tail"], pa.get("sid")
+    reg = pa["mode"] == "register"
+    st.markdown(("**Подтверждение номера**" if reg else "**Вход в кабинет**")
+                + f" · {html.escape(pa['phone'])}")
+    bot = tg_bot()
+    status, wait = ss.pop("pa_status", (None, 0))
+    if status == "sent":
+        st.success("📲 Код отправлен в Telegram" + (f", в чат с ботом @{bot}" if bot else "")
+                   + ". Введите его ниже.")
+    elif status == "wait":
+        st.info(f"Новый код можно получить через {wait} сек. Пока введите код из последнего "
+                "сообщения бота.")
+    elif status == "error":
+        st.warning("Не удалось отправить сообщение в Telegram. Попробуйте еще раз через "
+                   "минуту.")
+    elif status == "no_chat" and ss.get("pa_checked"):
+        st.warning("Бот пока не получил ваш номер. В чате с ботом нажмите кнопку "
+                   "«📱 Поделиться номером», подождите 10 секунд и нажмите «Получить код» снова.")
+
+    chats = chats_for_phone(tail, sid) if bot else []
+    if bot and not chats:
+        st.markdown("**Чтобы получить код:**\n"
+                    "1. Нажмите «Открыть бота»: откроется Telegram.\n"
+                    "2. Нажмите **«Старт»** (или «Запустить»), затем кнопку "
+                    "**«📱 Поделиться номером»** внизу чата.\n"
+                    "3. Вернитесь сюда и нажмите «Получить код».")
+    if bot:
+        # Кнопка «Получить код» всегда на одном месте и с одним названием: иначе
+        # нажатие потеряется, если бот получил номер между перерисовками страницы.
+        c1, c2 = st.columns(2)
+        c1.link_button("📲 Открыть бота", f"https://t.me/{bot}",
+                       type="secondary" if chats else "primary", use_container_width=True)
+        if c2.button("🔐 Получить код", key="pa_get", use_container_width=True):
+            if not chats:
+                with st.spinner("Проверяем..."):
+                    tg_check()
+            ss["pa_checked"] = True
+            ss["pa_status"] = send_tg_code(tail, sid)
+            st.rerun()
+
+    with st.form("pa_code_form", clear_on_submit=True):
+        code = st.text_input(f"Код из {CODE_DIGITS} цифр", max_chars=10, placeholder="123456")
+        submitted = st.form_submit_button("Подтвердить и войти", type="primary")
+    if reg:
+        st.caption("Нет Telegram? Попросите врача завести вам карточку и выдать код для входа.")
+    else:
+        st.caption("Нет Telegram? Введите код, который выдал врач.")
+    if st.button("← Изменить номер", key="pa_back"):
+        for k in ("pa", "pa_checked", "pa_status"):
+            ss.pop(k, None)
+        st.rerun()
+    if not submitted:
+        return
+
+    good, why = check_code(tail, code)
+    if not good:
+        log_action("login_failed", details="кабинет пациента: неверный код")
+        failed(why)
+        return
+    if reg:
+        signup = get_signup(sid)
+        if not signup:
+            ss.pop("pa", None)
+            st.warning("Анкета устарела. Заполните ее, пожалуйста, еще раз.")
+            return
+        pid, found = finish_signup(signup)
+        log_action("patient_register", None, pid, signup["name"],
+                   "привязан к карточке, которую завел врач" if found else "новая карточка")
+        enter_portal(pid, "после регистрации")
+    cards = cards_by_phone(tail, portal_only=True)
+    if not cards:
+        st.warning("Кабинет с этим номером закрыт. Обратитесь к врачу.")
+        return
+    if len(cards) == 1:
+        enter_portal(int(cards[0]["id"]), "по коду")
+    ss["pa_pick"] = [int(c["id"]) for c in cards]
+    ss.pop("pa", None)
+    st.rerun()
+
+
+def patient_pick() -> None:
+    """На один номер несколько карточек (например, родитель и дети): кого открыть."""
+    cards = [c for c in (get_portal_patient(pid) for pid in ss["pa_pick"]) if c]
+    if not cards:
+        ss.pop("pa_pick", None)
+        st.rerun()
+    st.write("На этот номер записано несколько пациентов. Чей кабинет открыть?")
+    for c in cards:
+        label = c["name"] + (f", {c['birth_year']} г.р." if c["birth_year"] else "") \
+            + (f" · врач {c['doctor']}" if c["doctor"] else "")
+        if st.button(label, key=f"pa_pick_{c['id']}", use_container_width=True):
+            enter_portal(int(c["id"]), "по коду")
+    if st.button("← Назад", key="pa_pick_back"):
+        ss.pop("pa_pick", None)
+        st.rerun()
 
 
 def pick_time(label: str, slots: list[datetime], key: str) -> datetime | None:
@@ -2090,6 +2627,10 @@ with st.sidebar:
     st.title("StomaAI PRO")
     pages = [PAGE_NEW, PAGE_PATIENTS, PAGE_APPTS] + ([PAGE_DOCTORS, PAGE_CLINIC, PAGE_BACKUP] if me["is_admin"] else [])
     page = st.radio("Раздел", pages, key="nav")
+    if me["is_admin"]:
+        n_pending = pending_doctors_count()
+        if n_pending:
+            st.info(f"🆕 Новых заявок от врачей: {n_pending}. Откройте «{PAGE_DOCTORS}».")
     st.write("---")
     st.caption(f"👤 {me['full_name']} ({me['username']})"
                + (" · администратор" if me["is_admin"] else ""))
@@ -2259,13 +2800,28 @@ def render_formula(pid: int, formula: dict[str, str]) -> None:
 def render_portal_access(pid: int, p: dict) -> None:
     _, active = get_portal_status(pid, DID)
     title = "🔑 Кабинет пациента: " + ("доступ открыт" if active else "доступ закрыт")
-    need = "телефон, имя и фамилию" + (" и год рождения" if PATIENT_LOGIN_NEEDS_YEAR else "")
+    need = "имя, фамилию" + (" и год рождения" if PATIENT_LOGIN_NEEDS_YEAR else "")
     with st.expander(title):
-        st.write(f"Пациент входит на вкладке «Я пациент»: вводит {need}, как они записаны "
-                 "в карточке. Он видит свои данные, зубную формулу и все свои заключения "
-                 "с PDF, но ничего не может изменить. Заметки врача он не видит.")
+        st.write("Пациент входит на вкладке «Я пациент» по номеру телефона и коду, который "
+                 "приходит в Telegram"
+                 + (f" (или без кода: вводит {need}, как в карточке)" if name_login_enabled()
+                    else "")
+                 + ". Он видит свои данные, зубную формулу и все свои заключения с PDF, "
+                 "но ничего не может изменить. Заметки врача он не видит.")
         if active:
-            if st.button("Закрыть доступ", key=f"portal_off_{pid}"):
+            c1, c2 = st.columns(2)
+            if c1.button("🔢 Выдать код для входа", key=f"portal_code_{pid}"):
+                tail = tg.phone_tail(p["phone"])
+                if not tail:
+                    st.warning("Сначала укажите в карточке полный номер телефона.")
+                    return
+                code = issue_code(tail, DOCTOR_CODE_MINUTES)
+                audit("portal_code", pid, p["name"])
+                st.success(f"Код для входа: **{code}**. Действует {DOCTOR_CODE_MINUTES} минут. "
+                           "Назовите его пациенту: он вводит свой телефон, нажимает "
+                           "«Получить код» и вводит этот код.")
+            c1.caption("Для пациента без Telegram.")
+            if c2.button("Закрыть доступ", key=f"portal_off_{pid}"):
                 close_patient_portal(pid, DID)
                 audit("portal_close", pid, p["name"])
                 st.rerun()
@@ -2851,6 +3407,30 @@ def page_doctors() -> None:
     st.title("👥 Врачи")
     st.caption("Каждый врач входит под своим логином и видит только своих пациентов.")
 
+    pending = list_pending_doctors()
+    if pending:
+        st.subheader(f"🆕 Заявки на регистрацию ({len(pending)})")
+        st.caption("Врач сам заполнил заявку на экране входа. Войти он сможет только после "
+                   "того, как вы ее одобрите. Перед одобрением лучше позвонить врачу.")
+        for d in pending:
+            with st.container(border=True):
+                c1, c2, c3 = st.columns([0.6, 0.2, 0.2])
+                c1.markdown(f"**{d['full_name']}** · {d['specialty'] or '—'}  \n"
+                            f"☎️ {d['phone'] or '—'} · логин «{d['username']}» · "
+                            f"заявка от {d['created']}")
+                who = f"{d['full_name']} ({d['username']})"
+                if c2.button("✅ Одобрить", key=f"approve_{d['id']}", type="primary",
+                             use_container_width=True):
+                    approve_doctor(d["id"])
+                    audit("doctor_approve", details=who)
+                    st.rerun()
+                if c3.button("🚫 Отклонить", key=f"reject_{d['id']}",
+                             use_container_width=True):
+                    reject_doctor(d["id"])
+                    audit("doctor_reject", details=who)
+                    st.rerun()
+        st.divider()
+
     with st.expander("➕ Добавить врача", expanded=False):
         with st.form("new_doctor", clear_on_submit=True):
             full_name = st.text_input("ФИО врача *", max_chars=80)
@@ -2883,8 +3463,11 @@ def page_doctors() -> None:
         status = "✅ активен" if d["active"] else "⛔ отключен"
         role = " · администратор" if d["is_admin"] else ""
         is_me = d["id"] == DID
-        with st.expander(f"{d['full_name']} ({d['username']}) · {status}{role} · "
+        spec = f" · {d['specialty']}" if d["specialty"] else ""
+        with st.expander(f"{d['full_name']} ({d['username']}){spec} · {status}{role} · "
                          f"пациентов: {d['patients']}" + (" · это вы" if is_me else "")):
+            if d["phone"]:
+                st.caption(f"☎️ {d['phone']}")
             if is_me:
                 st.write("Свой пароль меняйте в боковой панели.")
                 continue
@@ -2988,7 +3571,26 @@ def page_clinic() -> None:
     )
 
     st.divider()
+    render_patient_login_settings()
+    st.divider()
     render_telegram_settings()
+
+
+def render_patient_login_settings() -> None:
+    st.subheader("🙂 Вход пациентов")
+    st.write("Основной способ: телефон и одноразовый код из Telegram (или код, который "
+             "врач выдает в карточке пациента). Пациенты сами регистрируются на вкладке "
+             "«Я пациент» → «Регистрация».")
+    enabled = name_login_enabled()
+    new = st.toggle("Разрешить вход без кода: по телефону, имени и году рождения",
+                    value=enabled, key="name_login_toggle")
+    st.caption("Удобно для пациентов без Telegram, но менее надежно: имя и год рождения "
+               "знают многие. Если у всех ваших пациентов есть Telegram, лучше выключить.")
+    if new != enabled:
+        set_name_login(new)
+        audit("patient_login_settings",
+              details="вход по имени: " + ("включен" if new else "выключен"))
+        st.rerun()
 
 
 def render_telegram_settings() -> None:
