@@ -120,6 +120,7 @@ def _run(sql: str, params: tuple = (), fetch: str | None = None, commit: bool = 
 
 
 # Кабинет пациента: логин (цифры телефона), хэш пароля, доступ открыт/закрыт
+# (portal_login и portal_hash остались от входа по паролю и сейчас не используются)
 PORTAL_COLUMNS = (("portal_login", "TEXT"), ("portal_hash", "TEXT"),
                   ("portal_active", "INTEGER DEFAULT 0"))
 
@@ -543,20 +544,19 @@ def get_portal_status(pid: int, did: int) -> tuple[str | None, bool]:
     return (row[0], bool(row[1])) if row else (None, False)
 
 
-def open_patient_portal(pid: int, did: int, password: str) -> str | None:
-    """Выдать пациенту пароль. Возвращает текст ошибки или None при успехе."""
+def open_patient_portal(pid: int, did: int) -> str | None:
+    """Открыть пациенту кабинет. Возвращает текст ошибки или None при успехе."""
     p = get_patient(pid, did)
     if not p:
         return "Пациент не найден"
-    login = phone_login(p["phone"])
-    if len(login) < 7:
-        return "Сначала укажите в карточке полный номер телефона: он будет логином пациента"
-    busy = _run("SELECT 1 FROM patient_cards WHERE portal_login = ? AND portal_active = 1 "
-                "AND id <> ?", (login, pid), fetch="one")
-    if busy:
-        return "С этим телефоном уже открыт кабинет у другой карточки"
-    _run("UPDATE patient_cards SET portal_login = ?, portal_hash = ?, portal_active = 1 "
-         "WHERE id = ? AND doctor_id = ?", (login, hash_password(password), pid, did), commit=True)
+    if len(phone_login(p["phone"])) < 7:
+        return "Сначала укажите в карточке полный номер телефона"
+    if len(name_words(p["name"])) < 2:
+        return "Укажите в карточке имя и фамилию полностью (не инициалы): по ним пациент входит"
+    if PATIENT_LOGIN_NEEDS_YEAR and not p["birth_year"]:
+        return "Укажите в карточке год рождения: он нужен для входа пациента"
+    _run("UPDATE patient_cards SET portal_active = 1 WHERE id = ? AND doctor_id = ?",
+         (pid, did), commit=True)
     return None
 
 
@@ -565,14 +565,63 @@ def close_patient_portal(pid: int, did: int) -> None:
          (pid, did), commit=True)
 
 
-def authenticate_patient(phone: str, password: str) -> int | None:
-    """id карточки, если телефон и пароль верны и кабинет открыт."""
-    row = _run("SELECT id, portal_hash FROM patient_cards "
-               "WHERE portal_login = ? AND portal_active = 1", (phone_login(phone),), fetch="one")
-    if not row:
-        hash_password(password)  # одинаковое время ответа
+# Вход пациента без пароля: телефон + имя и фамилия (+ год рождения).
+# Если пароля нет, защита держится на ограничении попыток. Счетчик хранится
+# на сервере по номеру телефона, поэтому обновление страницы его не сбрасывает.
+PATIENT_LOGIN_NEEDS_YEAR = True
+PATIENT_MAX_FAILS = 5
+PATIENT_LOCK_SECONDS = 15 * 60
+
+
+@st.cache_resource(show_spinner=False)
+def _patient_fail_log() -> dict:
+    return {}
+
+
+def patient_login_locked(phone: str) -> int:
+    """Сколько секунд еще заблокирован вход для этого номера (0, если не заблокирован)."""
+    fails, until = _patient_fail_log().get(phone_login(phone), (0, 0.0))
+    return max(0, int(until - time.time()))
+
+
+def _patient_login_failed(phone: str) -> None:
+    log = _patient_fail_log()
+    key = phone_login(phone)
+    fails, _ = log.get(key, (0, 0.0))
+    fails += 1
+    until = time.time() + PATIENT_LOCK_SECONDS if fails >= PATIENT_MAX_FAILS else 0.0
+    log[key] = (0 if until else fails, until)
+
+
+def name_words(name: str | None) -> list[str]:
+    text = (name or "").casefold().replace("ё", "е")
+    return [w for w in re.split(r"[\s.,]+", text) if w]
+
+
+def names_match(typed: str, card_name: str) -> bool:
+    """Имя и фамилия в любом порядке; отчество в карточке можно не вводить."""
+    typed_w, card_w = name_words(typed), name_words(card_name)
+    if len(typed_w) < 2 or len(card_w) < 2:
+        return False
+    return set(typed_w) <= set(card_w)
+
+
+def authenticate_patient(phone: str, full_name: str, birth_year: int | None) -> int | None:
+    """id карточки, если данные совпали с открытым кабинетом."""
+    digits = phone_login(phone)
+    if len(digits) < 7 or patient_login_locked(phone):
         return None
-    return int(row[0]) if verify_password(password, row[1] or "") else None
+    rows = _run("SELECT id, name, birth_year, phone FROM patient_cards WHERE portal_active = 1",
+                fetch="all")
+    for pid, name, year, card_phone in rows:
+        if phone_login(card_phone) != digits or not names_match(full_name, name):
+            continue
+        if PATIENT_LOGIN_NEEDS_YEAR and (not year or int(year) != int(birth_year or 0)):
+            continue
+        _patient_fail_log().pop(digits, None)
+        return int(pid)
+    _patient_login_failed(phone)
+    return None
 
 
 def get_portal_patient(pid: int) -> dict | None:
@@ -586,11 +635,6 @@ def get_portal_patient(pid: int) -> dict | None:
     )
     keys = ("id", "name", "birth_year", "phone", "anamnesis", "dental_formula", "doctor", "login")
     return dict(zip(keys, row)) if row else None
-
-
-def set_patient_own_password(pid: int, password: str) -> None:
-    _run("UPDATE patient_cards SET portal_hash = ? WHERE id = ? AND portal_active = 1",
-         (hash_password(password), pid), commit=True)
 
 
 def list_portal_visits(pid: int) -> list[tuple]:
@@ -865,6 +909,14 @@ def pdf_button(rec: tuple, key: str, doctor_note: str | None = None, **kwargs) -
     )
 
 
+def year_input(label: str, value: int | None, key: str) -> int | None:
+    return st.number_input(
+        label, min_value=1900, max_value=datetime.now().year, value=value,
+        step=1, placeholder="например, 1985", key=key,
+    )
+
+
+
 # --- 8b. ВХОД ---
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_SECONDS = 60
@@ -906,18 +958,28 @@ def login_screen() -> None:
                 st.rerun()
             failed("Неверный логин или пароль, либо учетная запись отключена.")
     with tab_pat:
-        st.caption("Пароль для входа выдает ваш врач.")
+        st.caption("Введите данные так, как они записаны у вашего врача. "
+                   "Если войти не получается, попросите врача открыть вам кабинет.")
         with st.form("login_patient"):
             phone = st.text_input("Телефон", value="+998 ", placeholder="+998 90 123 45 67")
-            p_password = st.text_input("Пароль", type="password", key="p_pwd")
+            full_name = st.text_input("Имя и фамилия", placeholder="например, Азиз Каримов")
+            p_year = (year_input("Год рождения", None, "p_year")
+                      if PATIENT_LOGIN_NEEDS_YEAR else None)
             p_submitted = st.form_submit_button("Войти", type="primary")
         if p_submitted:
-            pid = authenticate_patient(phone, p_password)
-            if pid:
-                ss.clear()
-                ss["patient_id"] = pid
-                st.rerun()
-            failed("Неверный телефон или пароль, либо доступ закрыт. Обратитесь к врачу.")
+            wait = patient_login_locked(phone)
+            if wait:
+                st.error(f"Слишком много неудачных попыток для этого номера. Попробуйте "
+                         f"через {wait // 60 + 1} мин.")
+            else:
+                pid = authenticate_patient(phone, full_name, p_year)
+                if pid:
+                    ss.clear()
+                    ss["patient_id"] = pid
+                    st.rerun()
+                failed("Данные не совпали или кабинет закрыт. Проверьте телефон, имя и "
+                       "фамилию" + (" и год рождения" if PATIENT_LOGIN_NEEDS_YEAR else "")
+                       + " или обратитесь к врачу.")
 
 
 def patient_portal(p: dict) -> None:
@@ -925,22 +987,6 @@ def patient_portal(p: dict) -> None:
     with st.sidebar:
         st.title("StomaAI PRO")
         st.caption(f"🙂 {p['name']}")
-        with st.expander("🔑 Сменить пароль"):
-            with st.form("p_change_pwd", clear_on_submit=True):
-                old_pwd = st.text_input("Текущий пароль", type="password")
-                new_pwd = st.text_input(f"Новый пароль (не короче {MIN_PASSWORD_LEN})",
-                                        type="password")
-                new_pwd2 = st.text_input("Новый пароль еще раз", type="password")
-                if st.form_submit_button("Сменить"):
-                    if authenticate_patient(p["login"], old_pwd) != p["id"]:
-                        st.error("Текущий пароль неверный")
-                    elif len(new_pwd) < MIN_PASSWORD_LEN:
-                        st.error(f"Новый пароль короче {MIN_PASSWORD_LEN} символов")
-                    elif new_pwd != new_pwd2:
-                        st.error("Пароли не совпадают")
-                    else:
-                        set_patient_own_password(p["id"], new_pwd)
-                        st.success("Пароль изменен")
         st.button("🚪 Выйти", on_click=logout)
 
     st.title("🦷 Мой кабинет")
@@ -1059,13 +1105,6 @@ def patient_label(p: dict) -> str:
     visits = p.get("visits")
     tail = f" · визитов: {visits}" if visits is not None else ""
     return f"{p['name']}{year}{tail}"
-
-
-def year_input(label: str, value: int | None, key: str) -> int | None:
-    return st.number_input(
-        label, min_value=1900, max_value=datetime.now().year, value=value,
-        step=1, placeholder="например, 1985", key=key,
-    )
 
 
 def missing_new_patient_fields(name: str, phone: str, year: int | None) -> list[str]:
@@ -1244,33 +1283,23 @@ def render_formula(pid: int, formula: dict[str, str]) -> None:
 
 
 def render_portal_access(pid: int, p: dict) -> None:
-    login, active = get_portal_status(pid, DID)
+    _, active = get_portal_status(pid, DID)
     title = "🔑 Кабинет пациента: " + ("доступ открыт" if active else "доступ закрыт")
+    need = "телефон, имя и фамилию" + (" и год рождения" if PATIENT_LOGIN_NEEDS_YEAR else "")
     with st.expander(title):
-        st.write("Пациент входит в приложение на вкладке «Я пациент» по своему телефону "
-                 "и паролю. Он видит свои данные, зубную формулу и все свои заключения "
+        st.write(f"Пациент входит на вкладке «Я пациент»: вводит {need}, как они записаны "
+                 "в карточке. Он видит свои данные, зубную формулу и все свои заключения "
                  "с PDF, но ничего не может изменить. Заметки врача он не видит.")
         if active:
-            st.write(f"**Логин пациента (телефон):** +{login}")
-        with st.form(f"portal_{pid}", clear_on_submit=True):
-            pwd = st.text_input(
-                ("Новый пароль для пациента" if active else "Пароль для пациента")
-                + f" (не короче {MIN_PASSWORD_LEN})", type="password")
-            label = "Сменить пароль пациенту" if active else "Открыть доступ"
-            if st.form_submit_button(label):
-                if len(pwd) < MIN_PASSWORD_LEN:
-                    st.warning(f"Пароль короче {MIN_PASSWORD_LEN} символов")
-                else:
-                    err = open_patient_portal(pid, DID, pwd)
-                    if err:
-                        st.warning(err)
-                    else:
-                        st.success(f"Готово. Передайте пациенту: телефон {p['phone']}, "
-                                   "пароль тот, что вы ввели. Если позже измените телефон "
-                                   "в карточке, выдайте пароль заново.")
-        if active and st.button("Закрыть доступ", key=f"portal_off_{pid}"):
-            close_patient_portal(pid, DID)
-            st.rerun()
+            if st.button("Закрыть доступ", key=f"portal_off_{pid}"):
+                close_patient_portal(pid, DID)
+                st.rerun()
+        elif st.button("Открыть доступ", key=f"portal_on_{pid}", type="primary"):
+            err = open_patient_portal(pid, DID)
+            if err:
+                st.warning(err)
+            else:
+                st.rerun()
 
 
 def render_card(pid: int) -> None:
