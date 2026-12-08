@@ -8,6 +8,7 @@
 (см. secrets.toml.example) или в переменных окружения.
 """
 
+import base64
 import hashlib
 import hmac
 import io
@@ -170,6 +171,9 @@ def init_db() -> None:
            )""",
         commit=True,
     )
+    # Настройки клиники для PDF-протокола: название, адрес, телефон, логотип
+    _run("CREATE TABLE IF NOT EXISTS clinic_settings (key TEXT PRIMARY KEY, value TEXT)",
+         commit=True)
     if USE_PG:
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS complaint TEXT", commit=True)
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS patient_id BIGINT", commit=True)
@@ -183,6 +187,7 @@ def init_db() -> None:
         _run("ALTER TABLE patients ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE patient_cards ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE doctors ENABLE ROW LEVEL SECURITY", commit=True)
+        _run("ALTER TABLE clinic_settings ENABLE ROW LEVEL SECURITY", commit=True)
     else:
         cols = {row[1] for row in _run("PRAGMA table_info(patients)", fetch="all")}
         if "complaint" not in cols:
@@ -415,6 +420,40 @@ def delete_record(rec_id: int, did: int) -> None:
         (rec_id, did),
         commit=True,
     )
+
+
+# Клиника (шапка PDF-протокола). Одна запись на всё приложение.
+CLINIC_FIELDS = ("name", "address", "phone", "extra", "logo")
+LOGO_MAX_SIDE = 600     # px: логотип ужимаем, чтобы база и PDF оставались легкими
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_clinic() -> dict:
+    rows = _run("SELECT key, value FROM clinic_settings", fetch="all") or []
+    data = {k: v for k, v in rows if k in CLINIC_FIELDS}
+    return {k: data.get(k) or "" for k in CLINIC_FIELDS}
+
+
+def save_clinic(values: dict) -> None:
+    for key, value in values.items():
+        if key in CLINIC_FIELDS:
+            _run(
+                "INSERT INTO clinic_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (key, value or ""),
+                commit=True,
+            )
+    get_clinic.clear()
+
+
+def logo_to_b64(uploaded) -> str:
+    """Логотип → PNG в base64 (прозрачность сохраняется)."""
+    img = Image.open(uploaded)
+    img = img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+    img.thumbnail((LOGO_MAX_SIDE, LOGO_MAX_SIDE))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 # Врачи
@@ -657,6 +696,16 @@ _EMOJI_RE = re.compile(
     "\U00002600-\U000026FF\U0000FE0F\U0000200D]"
 )
 
+# Цвета протокола (RGB)
+PDF_ACCENT = (14, 116, 144)      # фирменный бирюзовый: шапка, заголовки
+PDF_DOCTOR = (21, 128, 61)       # зеленый: заключение врача
+PDF_AI = (100, 116, 139)         # серо-синий: заключение ИИ
+PDF_TEXT = (30, 41, 59)
+PDF_MUTED = (100, 116, 139)
+PDF_LIGHT = (241, 245, 249)
+PDF_WARN_BG = (254, 243, 199)
+PDF_WARN_BORDER = (217, 119, 6)
+
 
 def _find_fonts() -> tuple[Path | None, Path | None]:
     for regular, bold in FONT_CANDIDATES:
@@ -665,95 +714,360 @@ def _find_fonts() -> tuple[Path | None, Path | None]:
     return None, None
 
 
-def _clean_inline(text: str) -> str:
+def _strip_md(text: str) -> str:
+    """Убирает эмодзи и разметку Markdown, пробелы по краям не трогает."""
     text = _EMOJI_RE.sub("", text)
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
     text = re.sub(r"__(.+?)__", r"\1", text)
-    text = re.sub(r"(?<!\w)[*_](.+?)[*_](?!\w)", r"\1", text)
+    text = re.sub(r"(?<!\w)[*_](\S.*?)[*_](?!\w)", r"\1", text)
     text = re.sub(r"`([^`]*)`", r"\1", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    return text.strip()
+    return text
 
 
-def build_pdf(name: str, date: str, complaint: str | None, analysis: str,
-              doctor_note: str | None = None) -> bytes:
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=15)
-    pdf.add_page()
+def _clean_inline(text: str) -> str:
+    return _strip_md(text).strip()
 
+
+def _hex_rgb(color: str) -> tuple[int, int, int]:
+    color = color.lstrip("#")
+    return tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _ru_date(date: str) -> str:
+    """«2026-12-08 14:30» → «08.12.2026 14:30»."""
+    try:
+        fmt = "%Y-%m-%d %H:%M" if len(date) > 10 else "%Y-%m-%d"
+        dt = datetime.strptime(date, fmt)
+        return dt.strftime("%d.%m.%Y %H:%M" if len(date) > 10 else "%d.%m.%Y")
+    except (TypeError, ValueError):
+        return date or ""
+
+
+def years_word(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} год"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return f"{n} года"
+    return f"{n} лет"
+
+
+class ProtocolPDF(FPDF):
+    """A4 с нижним колонтитулом: клиника, номер протокола, страница."""
+
+    def __init__(self, family: str, prep, footer_text: str):
+        super().__init__(format="A4")
+        self.family, self.prep, self.footer_text = family, prep, footer_text
+
+    def footer(self) -> None:
+        self.set_y(-13)
+        self.set_draw_color(*PDF_LIGHT)
+        self.set_line_width(0.3)
+        self.line(self.l_margin, self.get_y(), self.w - self.r_margin, self.get_y())
+        self.ln(1.5)
+        self.set_font(self.family, "", 7.5)
+        self.set_text_color(*PDF_MUTED)
+        y = self.get_y()
+        self.cell(self.epw * 0.8, 4, self.prep(self.footer_text))
+        self.set_xy(self.l_margin, y)
+        self.cell(0, 4, f"Стр. {self.page_no()} из {{nb}}", align="R")
+
+
+def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict) -> bytes:
+    """Фирменный протокол консультации.
+
+    visit: id, date, complaint, analysis, doctor_note
+    patient: name, birth_year, phone, dental_formula
+    clinic: name, address, phone, extra, logo (PNG в base64)
+    """
     regular, bold = _find_fonts()
     if regular:
-        pdf.add_font("DejaVu", "", str(regular))
-        if bold:
-            pdf.add_font("DejaVu", "B", str(bold))
-        family, bold_style = "DejaVu", ("B" if bold else "")
-        prep = _clean_inline
+        prep = _strip_md
     else:
         # Без юникод-шрифта кириллица не отобразится: предупреждаем в интерфейсе
-        family, bold_style = "Helvetica", "B"
         def prep(t: str) -> str:
-            return _clean_inline(t).encode("latin-1", "replace").decode("latin-1")
+            return _strip_md(t).encode("latin-1", "replace").decode("latin-1")
 
-    def write(text: str, size: int = 11, style: str = "", h: float = 6) -> None:
+    clinic_name = (clinic.get("name") or "").strip() or "StomaAI PRO"
+    footer = f"{clinic_name} · Протокол № {visit.get('id', '')} · сформирован в StomaAI PRO"
+    family = "DejaVu" if regular else "Helvetica"
+    pdf = ProtocolPDF(family, prep, footer)
+    if regular:
+        pdf.add_font("DejaVu", "", str(regular))
+        pdf.add_font("DejaVu", "B", str(bold or regular))
+    pdf.set_margins(15, 14, 15)
+    pdf.set_auto_page_break(auto=True, margin=18)
+    pdf.add_page()
+    L, W = pdf.l_margin, pdf.epw
+
+    def font(size: float, style: str = "", color=PDF_TEXT) -> None:
         pdf.set_font(family, style, size)
+        pdf.set_text_color(*color)
+
+    def para(text: str, size: float = 10, style: str = "", color=PDF_TEXT, h: float = 5.2,
+             align: str = "L") -> None:
+        font(size, style, color)
         # new_x/new_y обязательны: иначе курсор остается справа и следующая
         # multi_cell(0, ...) падает с "Not enough horizontal space"
-        pdf.multi_cell(0, h, prep(text), new_x="LMARGIN", new_y="NEXT")
+        pdf.multi_cell(0, h, prep(text).strip(), new_x="LMARGIN", new_y="NEXT", align=align)
 
-    write("StomaAI PRO: протокол консультации", 15, bold_style, 9)
-    write(f"Пациент: {name}    Дата: {date}", 10)
-    pdf.ln(2)
-    if complaint:
-        write("Клиническая картина и жалобы", 12, bold_style, 7)
-        write(complaint, 10)
+    def need(space: float) -> None:
+        """Перенести блок на новую страницу, если он не помещается целиком."""
+        if pdf.get_y() + space > pdf.h - pdf.b_margin:
+            pdf.add_page()
+
+    def section(title: str, color, note: str | None = None) -> None:
+        need(22)
         pdf.ln(3)
-    if (doctor_note or "").strip():
-        write("Заключение врача", 13, bold_style, 8)
-        write(doctor_note.strip(), 10)
-        pdf.ln(4)
         y = pdf.get_y()
-        pdf.line(pdf.l_margin, y, pdf.w - pdf.r_margin, y)
-        pdf.ln(3)
+        pdf.set_fill_color(*color)
+        pdf.rect(L, y, 1.6, 7, style="F")
+        pdf.set_xy(L + 4, y)
+        font(11.5, "B", color)
+        pdf.cell(0, 7, prep(title), new_x="LMARGIN", new_y="NEXT")
+        if note:
+            para(note, 8, "", PDF_MUTED, 4)
+        pdf.ln(1.5)
 
-    write("Заключение ИИ (ознакомительное, не является диагнозом)", 13, bold_style, 8)
-    for raw in analysis.splitlines():
-        line = raw.rstrip()
-        if not line.strip():
-            pdf.ln(2)
-            continue
-        if re.fullmatch(r"\s*([-*_])\1{2,}\s*", line):  # --- разделитель
-            y = pdf.get_y() + 1
-            pdf.line(pdf.l_margin, y, pdf.w - pdf.r_margin, y)
-            pdf.ln(3)
-            continue
-        m = re.match(r"\s*(#{1,6})\s+(.*)", line)
-        if m:
-            size = {1: 14, 2: 13, 3: 12}.get(len(m.group(1)), 11)
-            pdf.ln(1)
-            write(m.group(2), size, bold_style, 7)
-            continue
-        m = re.match(r"(\s*)[-*+•]\s+(.*)", line)
-        if m:
-            indent = "    " * (len(m.group(1)) // 2)
-            write(f"{indent}• {m.group(2)}", 10)
-            continue
-        is_bold_line = line.strip().startswith("**") and line.strip().endswith("**")
-        write(line, 10, bold_style if is_bold_line else "")
+    def rich(text: str, size: float = 10, style: str = "", indent: float = 0,
+             bullet: str | None = None, h: float = 5.2) -> None:
+        """Строка с **жирными** фрагментами и висячим отступом для списков."""
+        text = _EMOJI_RE.sub("", text).lstrip()
+        pdf.set_left_margin(L + indent)
+        pdf.set_x(L + indent)
+        if bullet:
+            font(size, "B", PDF_ACCENT)
+            pdf.cell(4.5, h, bullet)
+            pdf.set_left_margin(L + indent + 4.5)
+        for i, part in enumerate(re.split(r"\*\*(.+?)\*\*", text)):
+            if not part:
+                continue
+            font(size, "B" if (i % 2 or style == "B") else "", PDF_TEXT)
+            pdf.write(h, prep(part))
+        pdf.ln(h)
+        pdf.set_left_margin(L)
+        pdf.set_x(L)
 
+    def markdown(md: str) -> None:
+        for raw in md.splitlines():
+            line = raw.rstrip()
+            if not line.strip():
+                pdf.ln(1.8)
+                continue
+            if re.fullmatch(r"\s*([-*_])\1{2,}\s*", line):  # --- разделитель
+                y = pdf.get_y() + 1
+                pdf.set_draw_color(*PDF_LIGHT)
+                pdf.set_line_width(0.4)
+                pdf.line(L, y, L + W, y)
+                pdf.ln(3)
+                continue
+            if line.lstrip().startswith("|"):  # таблица Markdown: строкой через «·»
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+                    continue
+                rich("  ·  ".join(c for c in cells if c), 9.5)
+                continue
+            m = re.match(r"\s*(#{1,6})\s+(.*)", line)
+            if m:
+                need(14)
+                pdf.ln(1.5)
+                size = {1: 12.5, 2: 12, 3: 11}.get(len(m.group(1)), 10.5)
+                rich(m.group(2).replace("**", ""), size, "B", h=6.2)
+                continue
+            m = re.match(r"(\s*)(?:[-*+•]|(\d+[.)]))\s+(.*)", line)
+            if m:
+                level = min(len(m.group(1).expandtabs(4)) // 2, 4)
+                bullet = f"{m.group(2)}" if m.group(2) else ("•" if level == 0 else "–")
+                if m.group(2):
+                    rich(f"**{m.group(2)}** {m.group(3)}", 10, indent=4 * level)
+                else:
+                    rich(m.group(3), 10, indent=4 * level, bullet=bullet)
+                continue
+            s = line.strip()
+            is_bold = s.startswith("**") and s.endswith("**") and s.count("**") == 2
+            rich(s.strip("*") if is_bold else s, 10, "B" if is_bold else "")
+
+    # ---------- Шапка клиники ----------
+    top = pdf.get_y()
+    text_x = L
+    logo_b64 = clinic.get("logo") or ""
+    if logo_b64:
+        try:
+            logo = Image.open(io.BytesIO(base64.b64decode(logo_b64)))
+            ratio = logo.width / max(logo.height, 1)
+            lh = 20.0
+            lw = min(lh * ratio, 45.0)
+            lh = lw / ratio
+            pdf.image(logo, x=L, y=top, w=lw, h=lh)
+            text_x = L + lw + 5
+        except Exception:  # noqa: BLE001  битый логотип не должен ломать протокол
+            text_x = L
+    pdf.set_xy(text_x, top)
+    font(15, "B", PDF_ACCENT)
+    pdf.multi_cell(L + W - text_x, 7, prep(clinic_name), new_x="LEFT", new_y="NEXT")
+    contacts = [clinic.get("address"), clinic.get("phone")]
+    contacts = [c.strip() for c in contacts if (c or "").strip()]
+    font(9, "", PDF_MUTED)
+    if contacts:
+        pdf.multi_cell(L + W - text_x, 4.6, prep("   ·   ".join(contacts)),
+                       new_x="LEFT", new_y="NEXT")
+    for extra in (clinic.get("extra") or "").strip().splitlines():
+        if extra.strip():
+            pdf.multi_cell(L + W - text_x, 4.6, prep(extra.strip()), new_x="LEFT", new_y="NEXT")
+    bottom = max(pdf.get_y(), top + (20 if text_x > L else 0)) + 3
+    pdf.set_fill_color(*PDF_ACCENT)
+    pdf.rect(L, bottom, W, 0.9, style="F")
+    pdf.set_xy(L, bottom + 5)
+
+    # ---------- Заголовок ----------
+    font(16, "B", PDF_TEXT)
+    pdf.cell(0, 8, "ПРОТОКОЛ КОНСУЛЬТАЦИИ", align="C", new_x="LMARGIN", new_y="NEXT")
+    font(9, "", PDF_MUTED)
+    pdf.cell(0, 5, prep(f"№ {visit.get('id', '')} от {_ru_date(str(visit.get('date', '')))[:10]}"),
+             align="C", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(4)
-    write(
-        "ВНИМАНИЕ: заключение ИИ носит ознакомительный характер. "
-        "Не является медицинским заключением. Окончательный диагноз и лечение "
-        "определяет лечащий врач после очного осмотра.",
-        8,
+
+    # ---------- Данные пациента ----------
+    year = patient.get("birth_year")
+    age = f"{year} ({years_word(datetime.now().year - int(year))})" if year else "—"
+    rows = [
+        ("Пациент", patient.get("name") or "—", "Дата визита", _ru_date(str(visit.get("date", "")))),
+        ("Год рождения", age, "Лечащий врач", doctor_name or "—"),
+        ("Телефон", patient.get("phone") or "—", "Протокол №", str(visit.get("id", ""))),
+    ]
+    box_y = pdf.get_y()
+    row_h, half = 10.5, W / 2
+    pdf.set_fill_color(*PDF_LIGHT)
+    pdf.rect(L, box_y, W, row_h * len(rows) + 3, style="F")
+    for i, (l1, v1, l2, v2) in enumerate(rows):
+        y = box_y + 2 + i * row_h
+        for j, (label, value) in enumerate(((l1, v1), (l2, v2))):
+            x = L + 4 + j * half
+            pdf.set_xy(x, y)
+            font(7.5, "", PDF_MUTED)
+            pdf.cell(half - 8, 3.8, label.upper())
+            pdf.set_xy(x, y + 3.9)
+            font(10.5, "B", PDF_TEXT)
+            pdf.cell(half - 8, 5.5, prep(str(value))[:60])
+    pdf.set_xy(L, box_y + row_h * len(rows) + 3)
+    pdf.ln(2)
+
+    # ---------- Жалобы ----------
+    if (visit.get("complaint") or "").strip():
+        section("Клиническая картина и жалобы", PDF_ACCENT)
+        para(visit["complaint"], 10)
+
+    # ---------- Зубная формула ----------
+    formula = parse_formula(patient.get("dental_formula"))
+    if formula:
+        section("Зубная формула (FDI)", PDF_ACCENT,
+                f"По данным карточки пациента на {datetime.now():%d.%m.%Y}")
+        need(34)
+        cw, y0 = W / 16, pdf.get_y()
+        pdf.set_line_width(0.2)
+
+        def tooth_row(teeth: list[int], y: float, numbers_on_top: bool) -> None:
+            num_y, code_y = (y, y + 4.5) if numbers_on_top else (y + 7.5, y)
+            for i, t in enumerate(teeth):
+                x = L + i * cw
+                code = formula.get(str(t), "")
+                pdf.set_draw_color(203, 213, 225)
+                if code:
+                    pdf.set_fill_color(*_hex_rgb(STATUS_COLORS.get(code, "#ffffff")))
+                    pdf.rect(x, code_y, cw, 7.5, style="DF")
+                else:
+                    pdf.rect(x, code_y, cw, 7.5, style="D")
+                pdf.set_xy(x, code_y)
+                font(9.5, "B", PDF_TEXT)
+                pdf.cell(cw, 7.5, code, align="C")
+                pdf.set_xy(x, num_y)
+                font(7, "", PDF_MUTED)
+                pdf.cell(cw, 4.5, str(t), align="C")
+
+        tooth_row(UPPER_TEETH, y0, True)
+        tooth_row(LOWER_TEETH, y0 + 14, False)
+        pdf.set_draw_color(*PDF_TEXT)
+        pdf.set_line_width(0.5)
+        pdf.line(L + 8 * cw, y0 + 2, L + 8 * cw, y0 + 24)       # середина челюсти
+        pdf.line(L, y0 + 13, L + W, y0 + 13)
+        pdf.set_xy(L, y0 + 27)
+        used = [k for k in TOOTH_STATUSES if k in formula.values()]
+        para("Обозначения: " + "; ".join(f"{k} — {TOOTH_STATUSES[k]}" for k in used),
+             8, "", PDF_MUTED, 4)
+
+    # ---------- Заключение врача ----------
+    section("Заключение врача", PDF_DOCTOR, "Диагноз и назначения лечащего врача")
+    note = (visit.get("doctor_note") or "").strip()
+    if note:
+        markdown(note)
+    else:
+        para("Врач пока не добавил заключение в программе. Место для записи от руки:",
+             9, "", PDF_MUTED)
+        pdf.set_draw_color(203, 213, 225)
+        pdf.set_line_width(0.2)
+        for _ in range(4):
+            pdf.ln(8)
+            pdf.line(L, pdf.get_y(), L + W, pdf.get_y())
+        pdf.ln(2)
+
+    # ---------- Заключение ИИ ----------
+    section("Заключение ИИ (ознакомительное)", PDF_AI,
+            "Подготовлено искусственным интеллектом StomaAI PRO. Не является диагнозом "
+            "и не заменяет осмотр врача.")
+    markdown(visit.get("analysis") or "")
+
+    # ---------- Предупреждение ----------
+    pdf.ln(4)
+    need(22)
+    pdf.set_fill_color(*PDF_WARN_BG)
+    pdf.set_draw_color(*PDF_WARN_BORDER)
+    pdf.set_line_width(0.3)
+    font(8.5, "", PDF_TEXT)
+    pdf.multi_cell(
+        0, 4.4,
+        prep("ВНИМАНИЕ. Заключение ИИ носит ознакомительный характер и не является медицинским "
+             "заключением. Окончательный диагноз и лечение определяет лечащий врач после "
+             "очного осмотра. Применение любых препаратов возможно только после очной "
+             "консультации и назначения врача."),
+        border=1, fill=True, padding=3, new_x="LMARGIN", new_y="NEXT",
     )
+
+    # ---------- Подпись и печать ----------
+    pdf.ln(8)
+    need(36)
+    y = pdf.get_y()
+    pdf.set_draw_color(*PDF_TEXT)
+    pdf.set_line_width(0.3)
+    font(9, "", PDF_MUTED)
+    pdf.set_xy(L, y)
+    pdf.cell(0, 5, "Лечащий врач")
+    pdf.line(L, y + 16, L + 70, y + 16)
+    pdf.set_xy(L, y + 17)
+    font(8, "", PDF_MUTED)
+    pdf.cell(70, 4, "(подпись)", align="C")
+    pdf.set_xy(L + 75, y + 11)
+    font(10, "B", PDF_TEXT)
+    pdf.cell(60, 5, prep(doctor_name or ""))
+    pdf.set_xy(L, y + 25)
+    font(9, "", PDF_MUTED)
+    pdf.cell(0, 5, f"Дата: {datetime.now():%d.%m.%Y}")
+    # место для печати
+    cx = L + W - 36
+    pdf.set_draw_color(*PDF_MUTED)
+    pdf.set_line_width(0.3)
+    with pdf.local_context():
+        pdf.set_dash_pattern(dash=1.2, gap=1.2)
+        pdf.ellipse(cx, y - 1, 32, 32, style="D")
+    pdf.set_xy(cx, y + 12.5)
+    font(9, "B", PDF_MUTED)
+    pdf.cell(32, 5, "М.П.", align="C")
+
     return bytes(pdf.output())
 
 
 @st.cache_data(show_spinner=False, max_entries=300)
-def cached_pdf(name: str, date: str, complaint: str | None, analysis: str,
-               doctor_note: str | None = None) -> bytes:
-    return build_pdf(name, date, complaint, analysis, doctor_note)
+def cached_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict) -> bytes:
+    return build_pdf(visit, patient, doctor_name, clinic)
 
 
 def safe_filename(text: str) -> str:
@@ -897,12 +1211,20 @@ def visit_title(date: str, complaint: str | None) -> str:
     return f"{date} · {first[:70]}{'…' if len(first) > 70 else ''}"
 
 
-def pdf_button(rec: tuple, key: str, doctor_note: str | None = None, **kwargs) -> None:
-    _, name, date, complaint, analysis = rec[:5]
+def pdf_button(visit: tuple, patient: dict, doctor_name: str | None, key: str,
+               **kwargs) -> None:
+    """visit: (id, дата, жалобы, заключение ИИ, заключение врача)."""
+    v_id, date, complaint, analysis, note = visit
+    pat = {k: patient.get(k) for k in ("name", "birth_year", "phone", "dental_formula")}
+    data = cached_pdf(
+        {"id": v_id, "date": date, "complaint": complaint, "analysis": analysis,
+         "doctor_note": note},
+        pat, doctor_name, get_clinic(),
+    )
     st.download_button(
-        "📥 Скачать PDF",
-        data=cached_pdf(name, date, complaint, analysis, doctor_note),
-        file_name=f"Protocol_{safe_filename(name)}_{date[:10]}.pdf",
+        "📥 Скачать PDF-протокол",
+        data=data,
+        file_name=f"Protocol_{safe_filename(pat['name'] or '')}_{date[:10]}.pdf",
         mime="application/pdf",
         key=key,
         **kwargs,
@@ -1028,8 +1350,8 @@ def patient_portal(p: dict) -> None:
             st.markdown(f"#### {AI_LABEL}")
             with st.container(border=True):
                 st.markdown(v_analysis)
-            pdf_button((v_id, p["name"], v_date, v_complaint, v_analysis), f"p_dl_{v_id}",
-                       doctor_note=v_note)
+            pdf_button((v_id, v_date, v_complaint, v_analysis, v_note), p, p["doctor"],
+                       f"p_dl_{v_id}")
 
 
 def logout() -> None:
@@ -1084,6 +1406,7 @@ if not API_KEY:
 PAGE_NEW = "🔬 Новый анализ"
 PAGE_PATIENTS = "🗂 Пациенты"
 PAGE_DOCTORS = "👥 Врачи"
+PAGE_CLINIC = "🏥 Клиника и PDF"
 NEW_PATIENT = 0          # пункт «Новый пациент» в списке выбора
 
 
@@ -1125,7 +1448,7 @@ def missing_new_patient_fields(name: str, phone: str, year: int | None) -> list[
 with st.sidebar:
     st.image("https://cdn-icons-png.flaticon.com/512/3467/3467830.png", width=80)
     st.title("StomaAI PRO")
-    pages = [PAGE_NEW, PAGE_PATIENTS] + ([PAGE_DOCTORS] if me["is_admin"] else [])
+    pages = [PAGE_NEW, PAGE_PATIENTS] + ([PAGE_DOCTORS, PAGE_CLINIC] if me["is_admin"] else [])
     page = st.radio("Раздел", pages, key="nav")
     st.write("---")
     st.caption(f"👤 {me['full_name']} ({me['username']})"
@@ -1241,7 +1564,9 @@ def page_new_analysis() -> None:
         st.markdown(last[4])
         c1, c2 = st.columns(2)
         with c1:
-            pdf_button(last, "dl_current", doctor_note=last[6], use_container_width=True)
+            last_patient = get_patient(last[5], DID) or {"name": last[1]}
+            pdf_button((last[0], last[2], last[3], last[4], last[6]), last_patient,
+                       me["full_name"], "dl_current", use_container_width=True)
         with c2:
             if last[5]:
                 st.button("🗂 Карточка пациента", on_click=go_to_card, args=(last[5],),
@@ -1370,8 +1695,8 @@ def render_card(pid: int) -> None:
             st.markdown(f"#### {AI_LABEL}")
             with st.container(border=True):
                 st.markdown(v_analysis)
-            pdf_button((v_id, p["name"], v_date, v_complaint, v_analysis), f"dl_{v_id}",
-                       doctor_note=v_note)
+            pdf_button((v_id, v_date, v_complaint, v_analysis, v_note), p, me["full_name"],
+                       f"dl_{v_id}")
             st.write("")
             sure = st.checkbox("Удалить этот визит", key=f"del_chk_{v_id}")
             if sure and st.button("Удалить безвозвратно", key=f"del_{v_id}"):
@@ -1507,6 +1832,80 @@ def page_doctors() -> None:
                             st.success("Пароль изменен")
 
 
+# --- 12b. КЛИНИКА (только для администратора) ---
+SAMPLE_VISIT = {
+    "id": 1024, "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    "complaint": "Ноющая боль в зубе 36 при приеме холодного, 3 дня.",
+    "doctor_note": "**Диагноз:** K02.1 Кариес дентина 36.\n\n"
+                   "**Назначено:**\n- Лечение кариеса 36, пломба\n- Профгигиена через 6 месяцев",
+    "analysis": "## ДИАГНОЗ\nK02.1 Кариес дентина зуба 36 (предположительно).\n\n"
+                "## КОМПЛЕКСНЫЙ ПЛАН ЛЕЧЕНИЯ\n* **I Фаза:** устранение боли.\n"
+                "* **II Фаза:** санация, лечение кариеса.\n\n"
+                "## ПРОГНОЗ И РИСКИ\nБлагоприятный при своевременном лечении.",
+}
+SAMPLE_PATIENT = {"name": "Пример Пациент", "birth_year": 1990, "phone": "+998 90 123 45 67",
+                  "dental_formula": json.dumps({"36": "С", "16": "П", "47": "К", "28": "О"})}
+
+
+def page_clinic() -> None:
+    st.title("🏥 Клиника и PDF-протокол")
+    st.caption("Эти данные печатаются в шапке каждого PDF-протокола у всех врачей. "
+               "Можно заполнить не все поля: пустые просто не попадут в PDF.")
+    clinic = get_clinic()
+
+    with st.form("clinic_form"):
+        name = st.text_input("Название клиники", clinic["name"], max_chars=100,
+                             placeholder="например, Стоматология «Улыбка»")
+        c1, c2 = st.columns(2)
+        with c1:
+            address = st.text_input("Адрес", clinic["address"], max_chars=200,
+                                    placeholder="г. Ташкент, ул. Амира Темура, 1")
+        with c2:
+            phone = st.text_input("Телефон клиники", clinic["phone"], max_chars=60,
+                                  placeholder="+998 71 123 45 67")
+        extra = st.text_area("Дополнительно (каждая строка отдельно): сайт, e-mail, "
+                             "Telegram, номер лицензии", clinic["extra"], height=90,
+                             max_chars=400)
+        logo_file = st.file_uploader("Логотип (PNG или JPG)", type=["png", "jpg", "jpeg"])
+        if st.form_submit_button("💾 Сохранить", type="primary"):
+            values = {"name": name.strip(), "address": address.strip(),
+                      "phone": phone.strip(), "extra": extra.strip()}
+            ok = True
+            if logo_file:
+                if logo_file.size > 5 * 1024 * 1024:
+                    st.warning("Логотип больше 5 МБ.")
+                    ok = False
+                else:
+                    try:
+                        values["logo"] = logo_to_b64(logo_file)
+                    except Exception:  # noqa: BLE001
+                        st.warning("Не удалось открыть логотип. Загрузите PNG или JPG.")
+                        ok = False
+            if ok:
+                save_clinic(values)
+                st.success("Сохранено. Новые PDF будут с этими данными.")
+                clinic = get_clinic()
+
+    if clinic["logo"]:
+        c1, c2 = st.columns([0.3, 0.7])
+        with c1:
+            st.image(base64.b64decode(clinic["logo"]), caption="Текущий логотип", width=160)
+        with c2:
+            if st.button("Убрать логотип"):
+                save_clinic({"logo": ""})
+                st.rerun()
+
+    st.divider()
+    st.subheader("Как выглядит протокол")
+    st.write("Скачайте пример с выдуманным пациентом, чтобы проверить шапку и логотип.")
+    st.download_button(
+        "📄 Скачать пример PDF",
+        data=cached_pdf(SAMPLE_VISIT, SAMPLE_PATIENT, me["full_name"], clinic),
+        file_name="Protocol_example.pdf",
+        mime="application/pdf",
+    )
+
+
 # Переходы, заказанные на прошлом шаге (менять ключ виджета можно только до его отрисовки)
 if "_select_patient" in ss:
     ss["an_patient"] = ss.pop("_select_patient")
@@ -1518,6 +1917,8 @@ if page == PAGE_PATIENTS:
     page_patients()
 elif page == PAGE_DOCTORS and me["is_admin"]:
     page_doctors()
+elif page == PAGE_CLINIC and me["is_admin"]:
+    page_clinic()
 else:
     page_new_analysis()
 
