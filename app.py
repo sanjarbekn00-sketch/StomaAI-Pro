@@ -119,6 +119,11 @@ def _run(sql: str, params: tuple = (), fetch: str | None = None, commit: bool = 
             cur.close()
 
 
+# Кабинет пациента: логин (цифры телефона), хэш пароля, доступ открыт/закрыт
+PORTAL_COLUMNS = (("portal_login", "TEXT"), ("portal_hash", "TEXT"),
+                  ("portal_active", "INTEGER DEFAULT 0"))
+
+
 @st.cache_resource(show_spinner=False)
 def init_db() -> None:
     """Создает таблицы и переносит старые записи один раз за запуск сервера.
@@ -168,6 +173,8 @@ def init_db() -> None:
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS complaint TEXT", commit=True)
         _run("ALTER TABLE patients ADD COLUMN IF NOT EXISTS patient_id BIGINT", commit=True)
         _run("ALTER TABLE patient_cards ADD COLUMN IF NOT EXISTS doctor_id BIGINT", commit=True)
+        for col, typ in PORTAL_COLUMNS:
+            _run(f"ALTER TABLE patient_cards ADD COLUMN IF NOT EXISTS {col} {typ}", commit=True)
         # Закрываем таблицы от публичного REST API Supabase: без политик RLS
         # анонимный ключ ничего не прочитает. Само приложение входит как
         # владелец БД и видит все записи.
@@ -183,6 +190,9 @@ def init_db() -> None:
         card_cols = {row[1] for row in _run("PRAGMA table_info(patient_cards)", fetch="all")}
         if "doctor_id" not in card_cols:
             _run("ALTER TABLE patient_cards ADD COLUMN doctor_id INTEGER", commit=True)
+        for col, typ in PORTAL_COLUMNS:
+            if col not in card_cols:
+                _run(f"ALTER TABLE patient_cards ADD COLUMN {col} {typ}", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_visits_patient ON patients (patient_id)", commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_cards_doctor ON patient_cards (doctor_id)", commit=True)
     _migrate_old_records()
@@ -509,6 +519,72 @@ def bootstrap_admin(reset: bool = False) -> bool:
     return True
 
 
+# Кабинет пациента. Логин пациента: его телефон (только цифры).
+def phone_login(phone: str | None) -> str:
+    return re.sub(r"\D", "", phone or "")
+
+
+def get_portal_status(pid: int, did: int) -> tuple[str | None, bool]:
+    row = _run("SELECT portal_login, COALESCE(portal_active, 0) FROM patient_cards "
+               "WHERE id = ? AND doctor_id = ?", (pid, did), fetch="one")
+    return (row[0], bool(row[1])) if row else (None, False)
+
+
+def open_patient_portal(pid: int, did: int, password: str) -> str | None:
+    """Выдать пациенту пароль. Возвращает текст ошибки или None при успехе."""
+    p = get_patient(pid, did)
+    if not p:
+        return "Пациент не найден"
+    login = phone_login(p["phone"])
+    if len(login) < 7:
+        return "Сначала укажите в карточке полный номер телефона: он будет логином пациента"
+    busy = _run("SELECT 1 FROM patient_cards WHERE portal_login = ? AND portal_active = 1 "
+                "AND id <> ?", (login, pid), fetch="one")
+    if busy:
+        return "С этим телефоном уже открыт кабинет у другой карточки"
+    _run("UPDATE patient_cards SET portal_login = ?, portal_hash = ?, portal_active = 1 "
+         "WHERE id = ? AND doctor_id = ?", (login, hash_password(password), pid, did), commit=True)
+    return None
+
+
+def close_patient_portal(pid: int, did: int) -> None:
+    _run("UPDATE patient_cards SET portal_active = 0 WHERE id = ? AND doctor_id = ?",
+         (pid, did), commit=True)
+
+
+def authenticate_patient(phone: str, password: str) -> int | None:
+    """id карточки, если телефон и пароль верны и кабинет открыт."""
+    row = _run("SELECT id, portal_hash FROM patient_cards "
+               "WHERE portal_login = ? AND portal_active = 1", (phone_login(phone),), fetch="one")
+    if not row:
+        hash_password(password)  # одинаковое время ответа
+        return None
+    return int(row[0]) if verify_password(password, row[1] or "") else None
+
+
+def get_portal_patient(pid: int) -> dict | None:
+    """Карточка для кабинета пациента (без заметок врача), только если доступ открыт."""
+    row = _run(
+        "SELECT c.id, c.name, c.birth_year, c.phone, c.anamnesis, c.dental_formula, d.full_name, c.portal_login "
+        "FROM patient_cards c LEFT JOIN doctors d ON d.id = c.doctor_id "
+        "WHERE c.id = ? AND c.portal_active = 1",
+        (pid,),
+        fetch="one",
+    )
+    keys = ("id", "name", "birth_year", "phone", "anamnesis", "dental_formula", "doctor", "login")
+    return dict(zip(keys, row)) if row else None
+
+
+def set_patient_own_password(pid: int, password: str) -> None:
+    _run("UPDATE patient_cards SET portal_hash = ? WHERE id = ? AND portal_active = 1",
+         (hash_password(password), pid), commit=True)
+
+
+def list_portal_visits(pid: int) -> list[tuple]:
+    return _run("SELECT id, date, complaint, analysis FROM patients "
+                "WHERE patient_id = ? ORDER BY id DESC", (pid,), fetch="all")
+
+
 # --- 5. PDF ---
 FONT_CANDIDATES = [
     (BASE_DIR / "fonts" / "DejaVuSans.ttf", BASE_DIR / "fonts" / "DejaVuSans-Bold.ttf"),
@@ -708,7 +784,61 @@ def render_footer() -> None:
     )
 
 
-# --- 8. ВХОД ВРАЧА ---
+# --- 8. ОБЩИЕ ЭЛЕМЕНТЫ ИНТЕРФЕЙСА ---
+STATUS_COLORS = {
+    "С": "#f8d7da", "Р": "#f5b7b1", "Pt": "#f1948a", "R": "#e6b0aa",
+    "П": "#d6eaf8", "К": "#fcf3cf", "И": "#d5f5e3", "ИЗ": "#e8daef",
+    "А": "#fdebd0", "О": "#e5e7e9",
+}
+
+
+def formula_html(formula: dict[str, str]) -> str:
+    """Схема зубов: номер FDI и обозначение, цвет по состоянию."""
+    def row(teeth: list[int], numbers_on_top: bool) -> str:
+        cells_num, cells_code = [], []
+        for i, t in enumerate(teeth):
+            code = formula.get(str(t), "")
+            gap = "border-left:3px solid #888;" if i == 8 else ""
+            bg = STATUS_COLORS.get(code, "transparent")
+            title = TOOTH_STATUSES.get(code, "здоров / не отмечен")
+            cells_num.append(f'<td style="{gap}color:#888;font-size:12px">{t}</td>')
+            cells_code.append(
+                f'<td title="{t}: {title}" style="{gap}background:{bg};'
+                f'font-weight:600;height:30px">{code}</td>'
+            )
+        num, code = "".join(cells_num), "".join(cells_code)
+        return f"<tr>{num}</tr><tr>{code}</tr>" if numbers_on_top else f"<tr>{code}</tr><tr>{num}</tr>"
+
+    style = (
+        "<style>.fdi{border-collapse:collapse;width:100%;max-width:760px;table-layout:fixed}"
+        ".fdi td{border:1px solid rgba(128,128,128,.35);text-align:center;padding:2px}"
+        "</style>"
+    )
+    return (
+        f'{style}<div style="overflow-x:auto"><table class="fdi">{row(UPPER_TEETH, True)}'
+        f'<tr><td colspan="16" style="border:none;height:6px"></td></tr>'
+        f"{row(LOWER_TEETH, False)}</table></div>"
+    )
+
+
+def visit_title(date: str, complaint: str | None) -> str:
+    first = (complaint or "").strip().splitlines()[0] if (complaint or "").strip() else "анализ снимка"
+    return f"{date} · {first[:70]}{'…' if len(first) > 70 else ''}"
+
+
+def pdf_button(rec: tuple, key: str, **kwargs) -> None:
+    _, name, date, complaint, analysis = rec[:5]
+    st.download_button(
+        "📥 Скачать PDF",
+        data=cached_pdf(name, date, complaint, analysis),
+        file_name=f"Protocol_{safe_filename(name)}_{date[:10]}.pdf",
+        mime="application/pdf",
+        key=key,
+        **kwargs,
+    )
+
+
+# --- 8b. ВХОД ---
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_SECONDS = 60
 
@@ -728,21 +858,93 @@ def login_screen() -> None:
                  f"{int(locked_until - time.time()) + 1} сек.")
         return
 
-    with st.form("login"):
-        username = st.text_input("Логин")
-        password = st.text_input("Пароль", type="password")
-        submitted = st.form_submit_button("Войти", type="primary")
-    if submitted:
-        doctor = authenticate(username, password)
-        if doctor:
-            ss.clear()
-            ss["doctor_id"] = doctor["id"]
-            st.rerun()
+    def failed(msg: str) -> None:
         ss["login_fails"] = ss.get("login_fails", 0) + 1
         if ss["login_fails"] >= MAX_LOGIN_ATTEMPTS:
             ss["login_fails"] = 0
             ss["login_locked_until"] = time.time() + LOCKOUT_SECONDS
-        st.error("Неверный логин или пароль, либо учетная запись отключена.")
+        st.error(msg)
+
+    tab_doc, tab_pat = st.tabs(["👨‍⚕️ Я врач", "🙂 Я пациент"])
+    with tab_doc:
+        with st.form("login"):
+            username = st.text_input("Логин")
+            password = st.text_input("Пароль", type="password")
+            submitted = st.form_submit_button("Войти", type="primary")
+        if submitted:
+            doctor = authenticate(username, password)
+            if doctor:
+                ss.clear()
+                ss["doctor_id"] = doctor["id"]
+                st.rerun()
+            failed("Неверный логин или пароль, либо учетная запись отключена.")
+    with tab_pat:
+        st.caption("Пароль для входа выдает ваш врач.")
+        with st.form("login_patient"):
+            phone = st.text_input("Телефон", value="+998 ", placeholder="+998 90 123 45 67")
+            p_password = st.text_input("Пароль", type="password", key="p_pwd")
+            p_submitted = st.form_submit_button("Войти", type="primary")
+        if p_submitted:
+            pid = authenticate_patient(phone, p_password)
+            if pid:
+                ss.clear()
+                ss["patient_id"] = pid
+                st.rerun()
+            failed("Неверный телефон или пароль, либо доступ закрыт. Обратитесь к врачу.")
+
+
+def patient_portal(p: dict) -> None:
+    """Кабинет пациента: только просмотр своих данных и заключений."""
+    with st.sidebar:
+        st.title("StomaAI PRO")
+        st.caption(f"🙂 {p['name']}")
+        with st.expander("🔑 Сменить пароль"):
+            with st.form("p_change_pwd", clear_on_submit=True):
+                old_pwd = st.text_input("Текущий пароль", type="password")
+                new_pwd = st.text_input(f"Новый пароль (не короче {MIN_PASSWORD_LEN})",
+                                        type="password")
+                new_pwd2 = st.text_input("Новый пароль еще раз", type="password")
+                if st.form_submit_button("Сменить"):
+                    if authenticate_patient(p["login"], old_pwd) != p["id"]:
+                        st.error("Текущий пароль неверный")
+                    elif len(new_pwd) < MIN_PASSWORD_LEN:
+                        st.error(f"Новый пароль короче {MIN_PASSWORD_LEN} символов")
+                    elif new_pwd != new_pwd2:
+                        st.error("Пароли не совпадают")
+                    else:
+                        set_patient_own_password(p["id"], new_pwd)
+                        st.success("Пароль изменен")
+        st.button("🚪 Выйти", on_click=logout)
+
+    st.title("🦷 Мой кабинет")
+    st.header(p["name"])
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Год рождения", p["birth_year"] or "—")
+    c2.metric("Телефон", p["phone"] or "—")
+    c3.metric("Ваш врач", p["doctor"] or "—")
+    if (p["anamnesis"] or "").strip():
+        st.write(f"**Анамнез:** {p['anamnesis']}")
+
+    formula = parse_formula(p["dental_formula"])
+    if formula:
+        st.subheader("Зубная формула (FDI)")
+        st.markdown(formula_html(formula), unsafe_allow_html=True)
+        used = [k for k in TOOTH_STATUSES if k in formula.values()]
+        st.caption("Обозначения: " + ", ".join(f"**{k}** {TOOTH_STATUSES[k]}" for k in used))
+
+    st.subheader("📋 Мои заключения")
+    st.info("Заключения подготовлены с помощью ИИ и носят ознакомительный характер. Они не "
+            "заменяют очную консультацию: диагноз и лечение определяет ваш врач. Любые "
+            "препараты принимайте только по его назначению.")
+    visits = list_portal_visits(p["id"])
+    if not visits:
+        st.write("Заключений пока нет.")
+    for v_id, v_date, v_complaint, v_analysis in visits:
+        with st.expander(visit_title(v_date, v_complaint)):
+            if (v_complaint or "").strip():
+                st.write(f"**Жалобы:** {v_complaint}")
+            st.markdown(v_analysis)
+            pdf_button((v_id, p["name"], v_date, v_complaint, v_analysis), f"p_dl_{v_id}")
 
 
 def logout() -> None:
@@ -761,7 +963,16 @@ except Exception as e:  # noqa: BLE001
     )
     st.stop()
 
-# Врача читаем из базы на каждом шаге: отключенный админом врач сразу выходит.
+# Пациента и врача читаем из базы на каждом шаге: если доступ закрыли,
+# человек сразу возвращается на экран входа.
+if ss.get("patient_id"):
+    portal_patient = get_portal_patient(ss["patient_id"])
+    if portal_patient:
+        patient_portal(portal_patient)
+        render_footer()
+        st.stop()
+    ss.pop("patient_id", None)
+
 me = get_doctor(ss["doctor_id"]) if ss.get("doctor_id") else None
 if not (me and me["active"]):
     ss.pop("doctor_id", None)
@@ -831,23 +1042,6 @@ def missing_new_patient_fields(name: str, phone: str, year: int | None) -> list[
     if not year:
         missing.append("год рождения")
     return missing
-
-
-def visit_title(date: str, complaint: str | None) -> str:
-    first = (complaint or "").strip().splitlines()[0] if (complaint or "").strip() else "анализ снимка"
-    return f"{date} · {first[:70]}{'…' if len(first) > 70 else ''}"
-
-
-def pdf_button(rec: tuple, key: str, **kwargs) -> None:
-    _, name, date, complaint, analysis = rec[:5]
-    st.download_button(
-        "📥 Скачать PDF",
-        data=cached_pdf(name, date, complaint, analysis),
-        file_name=f"Protocol_{safe_filename(name)}_{date[:10]}.pdf",
-        mime="application/pdf",
-        key=key,
-        **kwargs,
-    )
 
 
 with st.sidebar:
@@ -976,42 +1170,6 @@ def page_new_analysis() -> None:
 
 
 # --- 11. ПАЦИЕНТЫ ---
-STATUS_COLORS = {
-    "С": "#f8d7da", "Р": "#f5b7b1", "Pt": "#f1948a", "R": "#e6b0aa",
-    "П": "#d6eaf8", "К": "#fcf3cf", "И": "#d5f5e3", "ИЗ": "#e8daef",
-    "А": "#fdebd0", "О": "#e5e7e9",
-}
-
-
-def formula_html(formula: dict[str, str]) -> str:
-    """Схема зубов: номер FDI и обозначение, цвет по состоянию."""
-    def row(teeth: list[int], numbers_on_top: bool) -> str:
-        cells_num, cells_code = [], []
-        for i, t in enumerate(teeth):
-            code = formula.get(str(t), "")
-            gap = "border-left:3px solid #888;" if i == 8 else ""
-            bg = STATUS_COLORS.get(code, "transparent")
-            title = TOOTH_STATUSES.get(code, "здоров / не отмечен")
-            cells_num.append(f'<td style="{gap}color:#888;font-size:12px">{t}</td>')
-            cells_code.append(
-                f'<td title="{t}: {title}" style="{gap}background:{bg};'
-                f'font-weight:600;height:30px">{code}</td>'
-            )
-        num, code = "".join(cells_num), "".join(cells_code)
-        return f"<tr>{num}</tr><tr>{code}</tr>" if numbers_on_top else f"<tr>{code}</tr><tr>{num}</tr>"
-
-    style = (
-        "<style>.fdi{border-collapse:collapse;width:100%;max-width:760px;table-layout:fixed}"
-        ".fdi td{border:1px solid rgba(128,128,128,.35);text-align:center;padding:2px}"
-        "</style>"
-    )
-    return (
-        f'{style}<div style="overflow-x:auto"><table class="fdi">{row(UPPER_TEETH, True)}'
-        f'<tr><td colspan="16" style="border:none;height:6px"></td></tr>'
-        f"{row(LOWER_TEETH, False)}</table></div>"
-    )
-
-
 def render_formula(pid: int, formula: dict[str, str]) -> None:
     st.subheader("🦷 Зубная формула (FDI)")
     st.markdown(formula_html(formula), unsafe_allow_html=True)
@@ -1043,6 +1201,36 @@ def render_formula(pid: int, formula: dict[str, str]) -> None:
                         formula[str(t)] = status
                 save_formula(pid, DID, formula)
                 st.rerun()
+
+
+def render_portal_access(pid: int, p: dict) -> None:
+    login, active = get_portal_status(pid, DID)
+    title = "🔑 Кабинет пациента: " + ("доступ открыт" if active else "доступ закрыт")
+    with st.expander(title):
+        st.write("Пациент входит в приложение на вкладке «Я пациент» по своему телефону "
+                 "и паролю. Он видит свои данные, зубную формулу и все свои заключения "
+                 "с PDF, но ничего не может изменить. Заметки врача он не видит.")
+        if active:
+            st.write(f"**Логин пациента (телефон):** +{login}")
+        with st.form(f"portal_{pid}", clear_on_submit=True):
+            pwd = st.text_input(
+                ("Новый пароль для пациента" if active else "Пароль для пациента")
+                + f" (не короче {MIN_PASSWORD_LEN})", type="password")
+            label = "Сменить пароль пациенту" if active else "Открыть доступ"
+            if st.form_submit_button(label):
+                if len(pwd) < MIN_PASSWORD_LEN:
+                    st.warning(f"Пароль короче {MIN_PASSWORD_LEN} символов")
+                else:
+                    err = open_patient_portal(pid, DID, pwd)
+                    if err:
+                        st.warning(err)
+                    else:
+                        st.success(f"Готово. Передайте пациенту: телефон {p['phone']}, "
+                                   "пароль тот, что вы ввели. Если позже измените телефон "
+                                   "в карточке, выдайте пароль заново.")
+        if active and st.button("Закрыть доступ", key=f"portal_off_{pid}"):
+            close_patient_portal(pid, DID)
+            st.rerun()
 
 
 def render_card(pid: int) -> None:
@@ -1110,6 +1298,9 @@ def render_card(pid: int) -> None:
                 if ss.get("last_record_id") == v_id:
                     ss.pop("last_record_id")
                 st.rerun()
+
+    st.divider()
+    render_portal_access(pid, p)
 
     st.divider()
     with st.expander("🗑 Удалить пациента"):
