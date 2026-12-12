@@ -34,6 +34,7 @@ from PIL import Image
 
 import backup_core
 import booking_core as bk
+import mobile_ui
 import plan_core as plan
 import stats_core as stats
 import telegram_core as tg
@@ -2336,6 +2337,7 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+mobile_ui.apply_styles()   # мобильная версия: стили только для узкого экрана
 
 
 def render_footer() -> None:
@@ -3183,6 +3185,7 @@ with st.sidebar:
     pages = [PAGE_NEW, PAGE_PATIENTS, PAGE_APPTS] + ([PAGE_STATS, PAGE_DOCTORS, PAGE_PRICES, PAGE_CLINIC, PAGE_BACKUP]
                                                      if me["is_admin"] else [])
     page = st.radio("Раздел", pages, key="nav")
+    mobile_ui.close_sidebar_on_change(page)
     if me["is_admin"]:
         n_pending = pending_doctors_count()
         if n_pending:
