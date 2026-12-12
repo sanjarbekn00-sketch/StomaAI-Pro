@@ -1,0 +1,5 @@
+# Для тех, кто разворачивает функцию через Supabase CLI (supabase functions deploy payments).
+# Payme и Click не присылают ключ Supabase, поэтому проверка JWT выключена:
+# функция сама проверяет ключ Payme и подпись Click.
+[functions.payments]
+verify_jwt = false
