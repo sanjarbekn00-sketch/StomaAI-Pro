@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; img-src 'self'">
+  <title>StomaAI PRO</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="card">
+    <img src="../build/icon.png" alt="">
+    <h1>Нет связи с приложением</h1>
+    <p>Проверьте, что интернет работает, и нажмите «Повторить».</p>
+    <p>Если интернет есть, а ошибка повторяется, возможно, в программе указан неверный адрес приложения.</p>
+    <div class="row">
+      <button class="primary" id="retry">Повторить</button>
+      <button id="settings">Адрес приложения</button>
+    </div>
+    <p class="small" id="detail"></p>
+  </div>
+  <script src="offline.js"></script>
+</body>
+</html>

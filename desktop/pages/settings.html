@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; img-src 'self'">
+  <title>StomaAI PRO</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="card">
+    <img src="../build/icon.png" alt="">
+    <h1>Адрес приложения</h1>
+    <p>Скопируйте адрес из браузера, где открывается StomaAI PRO, и вставьте сюда.</p>
+    <input id="url" placeholder="https://stomaai-pro.streamlit.app" spellcheck="false" autofocus>
+    <p class="err" id="err"></p>
+    <div class="row">
+      <button class="primary" id="save">Сохранить</button>
+      <button id="cancel">Отмена</button>
+    </div>
+  </div>
+  <script src="settings.js"></script>
+</body>
+</html>

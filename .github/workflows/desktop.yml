@@ -1,0 +1,67 @@
+# Сборка программы StomaAI PRO для Windows (установщик .exe).
+# После каждого изменения папки desktop/ в main установщик выкладывается
+# в раздел Releases, ссылка на скачивание всегда одна и та же:
+#   https://github.com/<владелец>/<репозиторий>/releases/latest/download/StomaAI-PRO-Setup.exe
+# Адрес приложения можно задать переменной репозитория APP_URL
+# (Settings → Secrets and variables → Actions → Variables).
+name: Программа для Windows
+
+on:
+  push:
+    branches: [main]
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+  pull_request:
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+  workflow_dispatch: {}     # кнопка «Run workflow» для ручной сборки
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Адрес приложения
+        if: ${{ vars.APP_URL != '' }}
+        shell: bash
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          node -e "require('fs').writeFileSync('config.json', JSON.stringify({appUrl: process.env.APP_URL}, null, 2))"
+      - name: Номер версии
+        shell: bash
+        run: npm version --no-git-tag-version "1.0.${{ github.run_number }}"
+      - name: Установка
+        run: npm ci
+      - name: Сборка установщика
+        run: npm run dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StomaAI-PRO-Setup
+          path: desktop/dist/StomaAI-PRO-Setup.exe
+          if-no-files-found: error
+      - name: Публикация в Releases
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="desktop-v1.0.${{ github.run_number }}"
+          gh release create "$TAG" dist/StomaAI-PRO-Setup.exe \
+            --title "StomaAI PRO для Windows (сборка ${{ github.run_number }})" \
+            --notes "Скачайте StomaAI-PRO-Setup.exe и запустите. Программа откроет приложение клиники в отдельном окне." \
+            --latest
