@@ -35,6 +35,7 @@ from PIL import Image
 import backup_core
 import booking_core as bk
 import mobile_ui
+import payment_core as pay
 import plan_core as plan
 import stats_core as stats
 import telegram_core as tg
@@ -61,6 +62,14 @@ def get_setting(name: str, default: str | None = None) -> str | None:
 
 # --- 1. КОНФИГУРАЦИЯ API ---
 API_KEY = get_setting("GEMINI_API_KEY")
+
+# Онлайн-оплата (необязательно). Ключи, которыми Payme и Click подтверждают оплату,
+# хранятся в секретах функции Supabase, а не здесь: приложению нужны только номера
+# кассы для ссылки на оплату.
+PAYME_MERCHANT_ID = (get_setting("PAYME_MERCHANT_ID") or "").strip()
+PAYME_TEST = (get_setting("PAYME_TEST") or "").strip().lower() in ("1", "true", "yes", "да")
+CLICK_SERVICE_ID = (get_setting("CLICK_SERVICE_ID") or "").strip()
+CLICK_MERCHANT_ID = (get_setting("CLICK_MERCHANT_ID") or "").strip()
 MODEL_NAME = get_setting("GEMINI_MODEL", "gemini-2.5-flash")
 
 # --- 2. ТОТ САМЫЙ ЗОЛОТОЙ ПРОМПТ (НЕПРИКОСНОВЕННЫЙ) ---
@@ -340,6 +349,39 @@ def init_db() -> None:
            )""",
         commit=True,
     )
+    # Онлайн-оплата сметы (см. payment_core.py). Строка = заказ пациента на выбранные
+    # услуги плана. Оплату подтверждает функция Supabase (supabase/functions/payments).
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS payments (
+               id {id_col},
+               plan_id BIGINT NOT NULL,
+               patient_id BIGINT NOT NULL,
+               item_ids TEXT NOT NULL,
+               amount BIGINT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'new',
+               provider TEXT,
+               ext_id TEXT,
+               created TEXT NOT NULL,
+               paid_at TEXT
+           )""",
+        commit=True,
+    )
+    # Транзакции Payme (их состояние Payme спрашивает отдельно). Время: мс Unix.
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS payme_transactions (
+               id {id_col},
+               payme_id TEXT NOT NULL UNIQUE,
+               payment_id BIGINT NOT NULL,
+               amount BIGINT NOT NULL,
+               payme_time BIGINT NOT NULL,
+               create_time BIGINT NOT NULL,
+               perform_time BIGINT NOT NULL DEFAULT 0,
+               cancel_time BIGINT NOT NULL DEFAULT 0,
+               state INTEGER NOT NULL,
+               reason INTEGER
+           )""",
+        commit=True,
+    )
     # Рентген-снимки пациента и предварительное описание ИИ.
     # findings: JSON-список находок по зубам (для переноса в зубную формулу).
     _run(
@@ -382,7 +424,8 @@ def init_db() -> None:
         _run("ALTER TABLE appointments ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE patient_signups ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE patient_codes ENABLE ROW LEVEL SECURITY", commit=True)
-        for table in ("price_list", "treatment_plans", "plan_items", "xray_studies"):
+        for table in ("price_list", "treatment_plans", "plan_items", "payments",
+                      "payme_transactions", "xray_studies"):
             _run(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY", commit=True)
     else:
         cols = {row[1] for row in _run("PRAGMA table_info(patients)", fetch="all")}
@@ -414,6 +457,9 @@ def init_db() -> None:
     _run("CREATE INDEX IF NOT EXISTS idx_plans_patient ON treatment_plans (patient_id)",
          commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_plan_items_plan ON plan_items (plan_id)", commit=True)
+    _run("CREATE INDEX IF NOT EXISTS idx_payments_plan ON payments (plan_id)", commit=True)
+    _run("CREATE INDEX IF NOT EXISTS idx_payme_payment ON payme_transactions (payment_id)",
+         commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_xray_patient ON xray_studies (patient_id)", commit=True)
     # Последняя защита от двойной записи: в одно время у врача одна живая запись
     _run("CREATE UNIQUE INDEX IF NOT EXISTS uq_appt_slot ON appointments (doctor_id, start_at) "
@@ -504,6 +550,9 @@ AUDIT_ACTIONS = {
     "plan_edit": "✏️ Изменил план лечения",
     "plan_status": "🔄 Изменил статус плана",
     "plan_paid": "💵 Отметил оплату по плану",
+    "plan_paid_online": "💳 Онлайн-оплата по плану",
+    "plan_refund_online": "↩️ Возврат онлайн-оплаты",
+    "pay_order": "🙂💳 Пациент перешел к онлайн-оплате",
     "plan_delete": "🗑 Удалил план лечения",
     "plan_pdf": "📄 Скачал смету",
     "stats_view": "📊 Смотрел статистику",
@@ -1050,6 +1099,34 @@ def delete_plan(plan_id: int, did: int) -> None:
         return
     _run_batch([("DELETE FROM plan_items WHERE plan_id = ?", (plan_id,)),
                 ("DELETE FROM treatment_plans WHERE id = ?", (plan_id,))])
+
+
+# Онлайн-оплата: заказы пациента. Подтверждает оплату функция Supabase, приложение
+# только создает заказ и показывает его статус.
+PAYMENT_FIELDS = ("id", "plan_id", "patient_id", "item_ids", "amount", "status", "provider",
+                  "ext_id", "created", "paid_at")
+
+
+def list_plan_payments(plan_id: int) -> list[dict]:
+    rows = _run(f"SELECT {', '.join(PAYMENT_FIELDS)} FROM payments WHERE plan_id = ? "
+                "ORDER BY id DESC", (plan_id,), fetch="all") or []
+    return [dict(zip(PAYMENT_FIELDS, r)) for r in rows]
+
+
+def create_payment_order(plan_id: int, pid: int, item_ids: list[int], amount: int) -> int:
+    """Заказ на оплату выбранных услуг. Тот же неоплаченный заказ (те же услуги
+    и сумма, не старше REUSE_HOURS) используем повторно, чтобы не плодить строки."""
+    ids = pay.item_ids_text(item_ids)
+    since = (bk.now_local() - timedelta(hours=pay.REUSE_HOURS)).strftime("%Y-%m-%d %H:%M")
+    row = _run("SELECT id FROM payments WHERE plan_id = ? AND patient_id = ? AND item_ids = ? "
+               "AND amount = ? AND status = 'new' AND created >= ? ORDER BY id DESC LIMIT 1",
+               (plan_id, pid, ids, amount, since), fetch="one")
+    if row:
+        return int(row[0])
+    row = _run("INSERT INTO payments (plan_id, patient_id, item_ids, amount, status, created) "
+               "VALUES (?, ?, ?, ?, 'new', ?) RETURNING id",
+               (plan_id, pid, ids, amount, _now()), fetch="one", commit=True)
+    return int(row[0])
 
 
 # Врачи
@@ -3158,6 +3235,127 @@ def render_plan_totals(items: list[dict], discount: int) -> None:
         st.caption(f"По прайсу {money(t['gross'])}, скидка {money(t['discount'])}.")
 
 
+# --- Онлайн-оплата сметы (Payme, Click). Логика в payment_core.py,
+# подтверждение оплаты в supabase/functions/payments/index.ts ---
+UZS_NAMES = ("сум", "sum", "so'm", "som", "uzs", "сўм")
+
+
+def pay_methods() -> list[str]:
+    """Какие способы онлайн-оплаты включены. Нужна облачная база (Supabase):
+    туда функция оплаты записывает, что деньги пришли. Payme и Click
+    принимают только сумы."""
+    if not USE_PG or currency().strip().lower() not in UZS_NAMES:
+        return []
+    methods = []
+    if PAYME_MERCHANT_ID:
+        methods.append("payme")
+    if CLICK_SERVICE_ID and CLICK_MERCHANT_ID:
+        methods.append("click")
+    return methods
+
+
+def pay_return_url() -> str:
+    url = (get_setting("APP_URL") or "").strip()
+    if url:
+        return url
+    try:
+        with closing(db_connect()) as conn:
+            return tg.get_settings(conn, USE_PG).get(tg.KEY_APP_URL, "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def pay_item_label(i: dict) -> str:
+    tooth = f" (зуб {i['tooth']})" if (i.get("tooth") or "").strip() else ""
+    phase = plan.PHASE_ROMAN.get(plan.to_int(i["phase"], 2), "")
+    return f"{phase} · {i['name']}{tooth} · {money(plan.item_sum(i))}"
+
+
+def pay_recent(x: dict) -> bool:
+    """Заказ создан недавно: «оплата идет» еще может завершиться."""
+    since = (bk.now_local() - timedelta(hours=pay.REUSE_HOURS)).strftime("%Y-%m-%d %H:%M")
+    return (x["created"] or "") >= since
+
+
+def pay_status_label(x: dict) -> str:
+    if x["status"] == "pending" and not pay_recent(x):
+        return "✖️ Не завершена"
+    return pay.STATUS.get(x["status"], x["status"])
+
+
+def render_payments_history(payments: list[dict], key: str) -> None:
+    shown = [x for x in payments if x["status"] != "new"]
+    if not shown:
+        return
+    st.markdown("**История онлайн-оплат**")
+    st.dataframe(pd.DataFrame([{
+        "Заказ": f"№{x['id']}",
+        "Дата": x["paid_at"] or x["created"],
+        "Сумма": money(x["amount"]),
+        "Способ": pay.PROVIDERS.get(x["provider"] or "", "—"),
+        "Услуг": len(pay.parse_item_ids(x["item_ids"])),
+        "Статус": pay_status_label(x),
+    } for x in shown]), hide_index=True, width="stretch", key=key)
+
+
+def render_patient_pay(pl: dict, items: list[dict], p: dict) -> None:
+    """Кабинет пациента: оплата выбранных услуг плана через Payme или Click."""
+    methods = pay_methods()
+    if not methods:
+        return
+    plan_id = pl["id"]
+    payments = list_plan_payments(plan_id)
+    unpaid = [i for i in items if not i["paid"] and plan.item_sum(i) > 0]
+    if unpaid:
+        st.markdown("#### 💳 Оплатить онлайн")
+        labels = {i["id"]: pay_item_label(i) for i in unpaid}
+        chosen = st.multiselect("Какие услуги оплатить", list(labels), default=list(labels),
+                                format_func=labels.get, key=f"pay_sel_{plan_id}")
+        sel = [i for i in unpaid if i["id"] in chosen]
+        amount = pay.order_amount(sel, pl["discount"])
+        if not sel:
+            st.caption("Выберите хотя бы одну услугу.")
+        elif amount < pay.MIN_AMOUNT:
+            st.caption(f"Онлайн можно оплатить от {money(pay.MIN_AMOUNT)}. "
+                       "Выберите еще услуги или оплатите в клинике.")
+        else:
+            st.write(f"К оплате: **{money(amount)}**"
+                     + (f" (со скидкой {pl['discount']}%)" if plan.to_int(pl["discount"]) else ""))
+            key = f"pay_order_{plan_id}"
+            sig = (pay.item_ids_text(chosen), amount)
+            order = ss.get(key)
+            if order and order["sig"] == sig:
+                ret = pay_return_url()
+                cols = st.columns(len(methods))
+                for col, m in zip(cols, methods):
+                    if m == "payme":
+                        url = pay.payme_url(PAYME_MERCHANT_ID, order["id"], amount, ret,
+                                            test=PAYME_TEST)
+                    else:
+                        url = pay.click_url(CLICK_SERVICE_ID, CLICK_MERCHANT_ID, order["id"],
+                                            amount, ret)
+                    col.link_button(f"Оплатить через {pay.PROVIDERS[m]}", url,
+                                    type="primary", use_container_width=True)
+                st.caption(f"Заказ №{order['id']}. Страница оплаты откроется в новой вкладке. "
+                           "После оплаты вернитесь сюда и нажмите «🔄 Проверить оплату»: "
+                           "услуги отметятся оплаченными автоматически.")
+                if PAYME_TEST and "payme" in methods:
+                    st.caption("🧪 Payme в тестовом режиме: настоящие деньги не списываются.")
+            elif st.button("💳 Перейти к оплате", key=f"pay_go_{plan_id}", type="primary"):
+                oid = create_payment_order(plan_id, p["id"], chosen, amount)
+                ss[key] = {"id": oid, "sig": sig}
+                log_action("pay_order", None, p["id"], p["name"],
+                           f"план №{plan_id}, заказ №{oid} на {money(amount)}")
+                st.rerun()
+    waiting = any(x["status"] == "pending" and pay_recent(x) for x in payments)
+    if waiting and unpaid:
+        st.info("⏳ Платеж начат, ждем подтверждения от платежной системы. Обычно это "
+                "занимает до минуты после оплаты.")
+    if unpaid:
+        st.button("🔄 Проверить оплату", key=f"pay_check_{plan_id}")
+    render_payments_history(payments, f"pay_hist_{plan_id}")
+
+
 def render_patient_plans(p: dict) -> None:
     """Кабинет пациента: согласованные планы лечения со стоимостью (только просмотр)."""
     plans = list_portal_plans(p["id"])
@@ -3185,6 +3383,7 @@ def render_patient_plans(p: dict) -> None:
                 )
             if (pl["note"] or "").strip():
                 st.info(f"🩺 Комментарий врача: {pl['note']}")
+            render_patient_pay(pl, items, p)
             st.caption("Смета предварительная: если при лечении что-то изменится, врач "
                        "скажет заранее.")
             plan_pdf_button(pl, items, p, p["doctor"], f"p_plan_pdf_{pl['id']}")
@@ -3870,6 +4069,15 @@ def render_plan_editor(pl: dict, p: dict) -> None:
     else:
         st.caption("🙈 Пациент этот план не видит. Чтобы показать, поставьте статус "
                    "«Согласован» в настройках плана.")
+    if USE_PG:
+        payments = [x for x in list_plan_payments(plan_id) if x["status"] != "new"]
+        if payments:
+            with st.expander(f"💳 Онлайн-оплаты пациента ({len(payments)})"):
+                st.caption("Оплаченные онлайн услуги отмечаются «Оплачено» автоматически.")
+                render_payments_history(payments, f"doc_pay_hist_{plan_id}")
+        elif pay_methods() and pl["status"] in plan.PATIENT_VISIBLE:
+            st.caption("💳 Пациент может оплатить этот план онлайн в своем кабинете "
+                       "(" + ", ".join(pay.PROVIDERS[m] for m in pay_methods()) + ").")
 
     with st.expander("⚙️ Название, статус, общая скидка, комментарий"):
         with st.form(f"plan_set_{plan_id}"):
@@ -4968,6 +5176,8 @@ def page_clinic() -> None:
     render_patient_login_settings()
     st.divider()
     render_telegram_settings()
+    st.divider()
+    render_payment_settings()
 
 
 def render_patient_login_settings() -> None:
@@ -4985,6 +5195,36 @@ def render_patient_login_settings() -> None:
         audit("patient_login_settings",
               details="вход по имени: " + ("включен" if new else "выключен"))
         st.rerun()
+
+
+def render_payment_settings() -> None:
+    st.subheader("💳 Онлайн-оплата (Payme, Click)")
+    methods = pay_methods()
+    if not USE_PG:
+        st.info("Онлайн-оплата работает только с облачной базой Supabase (DATABASE_URL).")
+        return
+    if currency().strip().lower() not in UZS_NAMES:
+        st.warning(f"Валюта смет «{currency()}», а Payme и Click принимают только сумы. "
+                   "Поставьте валюту «сум» в разделе «💰 Прайс-лист».")
+        return
+    if methods:
+        st.success("Пациенты могут оплачивать согласованные планы в кабинете через: "
+                   + ", ".join(pay.PROVIDERS[m] for m in methods) + "."
+                   + (" Payme в тестовом режиме (PAYME_TEST)." if PAYME_TEST else ""))
+    else:
+        st.info("Онлайн-оплата выключена. Чтобы включить, добавьте в Secrets номера кассы "
+                "Payme (PAYME_MERCHANT_ID) и/или Click (CLICK_SERVICE_ID и CLICK_MERCHANT_ID) "
+                "и настройте функцию Supabase. Пошагово: README, раздел «Онлайн-оплата».")
+    urls = pay.webhook_urls(pay.webhook_base(DATABASE_URL, get_setting("PAYMENTS_WEBHOOK_URL")))
+    if urls:
+        st.write("Адреса для кабинетов платежных систем (их спросят при подключении):")
+        st.code(f"Payme (Endpoint URL):         {urls['payme']}\n"
+                f"Click (Prepare URL):          {urls['click_prepare']}\n"
+                f"Click (Complete URL):         {urls['click_complete']}", language=None)
+    if not pay_return_url():
+        st.caption("Совет: укажите адрес приложения в блоке «📲 Напоминания в Telegram» "
+                   "или строкой APP_URL в Secrets, чтобы после оплаты пациент мог "
+                   "вернуться в приложение по кнопке.")
 
 
 def render_telegram_settings() -> None:
@@ -5035,6 +5275,8 @@ TABLE_TITLES = {
     "audit_log": "записи журнала", "doctor_schedule": "расписания врачей",
     "appointments": "записи на прием", "price_list": "услуги прайс-листа",
     "treatment_plans": "планы лечения", "plan_items": "строки планов",
+    "payments": "онлайн-оплаты", "payme_transactions": "транзакции Payme",
+    "xray_studies": "рентген-снимки",
 }
 
 
