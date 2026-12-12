@@ -40,7 +40,8 @@ jobs:
         shell: bash
         env:
           APP_URL: ${{ vars.APP_URL }}
-        run: node -e "require('fs').writeFileSync('config.json', JSON.stringify({appUrl: process.env.APP_URL}, null, 2))"
+        run: |
+          node -e "require('fs').writeFileSync('config.json', JSON.stringify({appUrl: process.env.APP_URL}, null, 2))"
       - name: Номер версии
         shell: bash
         run: npm version --no-git-tag-version "1.0.${{ github.run_number }}"
