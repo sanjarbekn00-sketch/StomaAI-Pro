@@ -19,7 +19,7 @@ FORMAT_VERSION = 1
 # Порядок важен только для удобства чтения: внешних ключей в базе нет
 TABLES = ("doctors", "patient_cards", "patients", "visit_chat", "clinic_settings",
           "doctor_schedule", "appointments", "price_list", "treatment_plans", "plan_items",
-          "audit_log")
+          "xray_studies", "audit_log")
 # Журнал действий при восстановлении не перезаписывается: он должен показывать,
 # что происходило на самом деле, в том числе само восстановление.
 RESTORE_TABLES = tuple(t for t in TABLES if t != "audit_log")

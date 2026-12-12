@@ -37,6 +37,7 @@ import booking_core as bk
 import plan_core as plan
 import stats_core as stats
 import telegram_core as tg
+import xray_core as xr
 
 # --- 0. НАСТРОЙКИ СТРАНИЦЫ (должно быть первым вызовом st.*) ---
 st.set_page_config(page_title="StomaAI PRO", page_icon="🦷", layout="wide")
@@ -338,6 +339,25 @@ def init_db() -> None:
            )""",
         commit=True,
     )
+    # Рентген-снимки пациента и предварительное описание ИИ.
+    # findings: JSON-список находок по зубам (для переноса в зубную формулу).
+    _run(
+        f"""CREATE TABLE IF NOT EXISTS xray_studies (
+               id {id_col},
+               patient_id BIGINT NOT NULL,
+               doctor_id BIGINT NOT NULL,
+               created TEXT NOT NULL,
+               xray_type TEXT,
+               teeth TEXT,
+               question TEXT,
+               report TEXT NOT NULL,
+               findings TEXT,
+               image TEXT,
+               doctor_note TEXT,
+               changed TEXT
+           )""",
+        commit=True,
+    )
     if USE_PG:
         for col, typ in DOCTOR_COLUMNS:
             _run(f"ALTER TABLE doctors ADD COLUMN IF NOT EXISTS {col} {typ}", commit=True)
@@ -361,7 +381,7 @@ def init_db() -> None:
         _run("ALTER TABLE appointments ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE patient_signups ENABLE ROW LEVEL SECURITY", commit=True)
         _run("ALTER TABLE patient_codes ENABLE ROW LEVEL SECURITY", commit=True)
-        for table in ("price_list", "treatment_plans", "plan_items"):
+        for table in ("price_list", "treatment_plans", "plan_items", "xray_studies"):
             _run(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY", commit=True)
     else:
         cols = {row[1] for row in _run("PRAGMA table_info(patients)", fetch="all")}
@@ -393,6 +413,7 @@ def init_db() -> None:
     _run("CREATE INDEX IF NOT EXISTS idx_plans_patient ON treatment_plans (patient_id)",
          commit=True)
     _run("CREATE INDEX IF NOT EXISTS idx_plan_items_plan ON plan_items (plan_id)", commit=True)
+    _run("CREATE INDEX IF NOT EXISTS idx_xray_patient ON xray_studies (patient_id)", commit=True)
     # Последняя защита от двойной записи: в одно время у врача одна живая запись
     _run("CREATE UNIQUE INDEX IF NOT EXISTS uq_appt_slot ON appointments (doctor_id, start_at) "
          "WHERE status IN ('booked', 'done', 'no_show')", commit=True)
@@ -486,6 +507,11 @@ AUDIT_ACTIONS = {
     "plan_pdf": "📄 Скачал смету",
     "stats_view": "📊 Смотрел статистику",
     "stats_export": "📥 Скачал статистику (Excel)",
+    "xray_analysis": "🩻 Анализ рентгена ИИ",
+    "xray_note": "🩺 Заключение врача по рентгену",
+    "xray_formula": "🦷 Перенес находки рентгена в формулу",
+    "xray_delete": "🗑 Удалил рентген-снимок",
+    "xray_pdf": "📄 Скачал PDF по рентгену",
 }
 AUDIT_SHOW_LIMIT = 2000      # сколько последних записей показывать в журнале
 
@@ -618,6 +644,7 @@ def delete_patient(pid: int, did: int) -> None:
     _run("DELETE FROM plan_items WHERE plan_id IN "
          "(SELECT id FROM treatment_plans WHERE patient_id = ?)", (pid,), commit=True)
     _run("DELETE FROM treatment_plans WHERE patient_id = ?", (pid,), commit=True)
+    _run("DELETE FROM xray_studies WHERE patient_id = ?", (pid,), commit=True)
     _run("DELETE FROM patient_cards WHERE id = ? AND doctor_id = ?", (pid, did), commit=True)
 
 
@@ -757,6 +784,76 @@ def delete_record(rec_id: int, did: int) -> None:
         "DELETE FROM patients WHERE id = ? AND patient_id IN "
         "(SELECT id FROM patient_cards WHERE doctor_id = ?)",
         (rec_id, did),
+        commit=True,
+    )
+
+
+# Рентген-снимки. Доступ только врачу, который ведет карточку пациента.
+XRAY_COLS = ("id", "patient_id", "created", "xray_type", "teeth", "question", "report",
+             "findings", "doctor_note")
+
+
+def save_xray(pid: int, did: int, xray_type: str, teeth: str, question: str, report: str,
+              findings: list[dict], image_b64: str | None) -> int:
+    row = _run(
+        "INSERT INTO xray_studies (patient_id, doctor_id, created, xray_type, teeth, question, "
+        "report, findings, image) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        (pid, did, _now(), xray_type, teeth, question, report,
+         json.dumps(findings, ensure_ascii=False), image_b64),
+        fetch="one",
+        commit=True,
+    )
+    return int(row[0])
+
+
+def _xray_rows(where: str, params: tuple) -> list[dict]:
+    rows = _run(
+        f"SELECT x.{', x.'.join(XRAY_COLS)} FROM xray_studies x "
+        f"JOIN patient_cards c ON c.id = x.patient_id WHERE {where} ORDER BY x.id DESC",
+        params,
+        fetch="all",
+    ) or []
+    return [dict(zip(XRAY_COLS, r)) for r in rows]
+
+
+def list_xrays(pid: int, did: int) -> list[dict]:
+    return _xray_rows("x.patient_id = ? AND c.doctor_id = ?", (pid, did))
+
+
+def get_xray(xid: int, did: int) -> dict | None:
+    rows = _xray_rows("x.id = ? AND c.doctor_id = ?", (xid, did))
+    return rows[0] if rows else None
+
+
+def get_xray_image(xid: int, did: int) -> Image.Image | None:
+    row = _run(
+        "SELECT x.image FROM xray_studies x JOIN patient_cards c ON c.id = x.patient_id "
+        "WHERE x.id = ? AND c.doctor_id = ?",
+        (xid, did),
+        fetch="one",
+    )
+    if not row or not row[0]:
+        return None
+    try:
+        return Image.open(io.BytesIO(base64.b64decode(row[0]))).convert("RGB")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def save_xray_note(xid: int, did: int, note: str) -> None:
+    _run(
+        "UPDATE xray_studies SET doctor_note = ?, changed = ? WHERE id = ? AND patient_id IN "
+        "(SELECT id FROM patient_cards WHERE doctor_id = ?)",
+        (note, _now(), xid, did),
+        commit=True,
+    )
+
+
+def delete_xray(xid: int, did: int) -> None:
+    _run(
+        "DELETE FROM xray_studies WHERE id = ? AND patient_id IN "
+        "(SELECT id FROM patient_cards WHERE doctor_id = ?)",
+        (xid, did),
         commit=True,
     )
 
@@ -1761,11 +1858,14 @@ def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict)
     """Фирменный протокол консультации.
 
     visit: id, date, complaint, analysis, doctor_note
+           (+ для рентгена: kind="xray", image — снимок JPEG в base64)
     patient: name, birth_year, phone, dental_formula
     clinic: name, address, phone, extra, logo (PNG в base64)
     """
+    is_xray = visit.get("kind") == "xray"
+    number = f"{'Рентген' if is_xray else 'Протокол'} № {visit.get('id', '')}"
     clinic_name = (clinic.get("name") or "").strip() or "StomaAI PRO"
-    footer = f"{clinic_name} · Протокол № {visit.get('id', '')} · сформирован в StomaAI PRO"
+    footer = f"{clinic_name} · {number} · сформирован в StomaAI PRO"
     pdf, prep, family = _new_pdf(footer)
     L, W = pdf.l_margin, pdf.epw
 
@@ -1861,9 +1961,10 @@ def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict)
 
     # ---------- Заголовок ----------
     font(16, "B", PDF_TEXT)
-    pdf.cell(0, 8, "ПРОТОКОЛ КОНСУЛЬТАЦИИ", align="C", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 8, "ОПИСАНИЕ РЕНТГЕНОВСКОГО СНИМКА" if is_xray else "ПРОТОКОЛ КОНСУЛЬТАЦИИ",
+             align="C", new_x="LMARGIN", new_y="NEXT")
     font(9, "", PDF_MUTED)
-    pdf.cell(0, 5, prep(f"№ {visit.get('id', '')} от {_ru_date(str(visit.get('date', '')))[:10]}"),
+    pdf.cell(0, 5, prep(f"{number} от {_ru_date(str(visit.get('date', '')))[:10]}"),
              align="C", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(4)
 
@@ -1871,16 +1972,35 @@ def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict)
     year = patient.get("birth_year")
     age = f"{year} ({years_word(datetime.now().year - int(year))})" if year else "—"
     rows = [
-        ("Пациент", patient.get("name") or "—", "Дата визита", _ru_date(str(visit.get("date", "")))),
+        ("Пациент", patient.get("name") or "—",
+         "Дата снимка" if is_xray else "Дата визита", _ru_date(str(visit.get("date", "")))),
         ("Год рождения", age, "Лечащий врач", doctor_name or "—"),
-        ("Телефон", patient.get("phone") or "—", "Протокол №", str(visit.get("id", ""))),
+        ("Телефон", patient.get("phone") or "—", number.split(" №")[0] + " №",
+         str(visit.get("id", ""))),
     ]
     _pdf_info_box(pdf, rows, prep, font)
 
     # ---------- Жалобы ----------
     if (visit.get("complaint") or "").strip():
-        section("Клиническая картина и жалобы", PDF_ACCENT)
+        section("Снимок и вопрос врача" if is_xray else "Клиническая картина и жалобы",
+                PDF_ACCENT)
         para(visit["complaint"], 10)
+
+    # ---------- Рентген-снимок ----------
+    if visit.get("image"):
+        try:
+            shot = Image.open(io.BytesIO(base64.b64decode(visit["image"])))
+            ratio = shot.width / max(shot.height, 1)
+            iw = W
+            ih = iw / ratio
+            if ih > 110:                       # высокий снимок не растягиваем на всю страницу
+                ih, iw = 110.0, 110.0 * ratio
+            section("Рентгеновский снимок", PDF_ACCENT)
+            need(ih + 4)
+            pdf.image(shot, x=L + (W - iw) / 2, y=pdf.get_y(), w=iw, h=ih)
+            pdf.set_y(pdf.get_y() + ih + 2)
+        except Exception:  # noqa: BLE001  битый снимок не должен ломать документ
+            pass
 
     # ---------- Зубная формула ----------
     formula = parse_formula(patient.get("dental_formula"))
@@ -1936,9 +2056,12 @@ def build_pdf(visit: dict, patient: dict, doctor_name: str | None, clinic: dict)
         pdf.ln(2)
 
     # ---------- Заключение ИИ ----------
-    section("Заключение ИИ (ознакомительное)", PDF_AI,
-            "Подготовлено искусственным интеллектом StomaAI PRO. Не является диагнозом "
-            "и не заменяет осмотр врача.")
+    if is_xray:
+        section("Предварительное описание снимка ИИ", PDF_AI, xr.DISCLAIMER)
+    else:
+        section("Заключение ИИ (ознакомительное)", PDF_AI,
+                "Подготовлено искусственным интеллектом StomaAI PRO. Не является диагнозом "
+                "и не заменяет осмотр врача.")
     markdown(visit.get("analysis") or "")
 
     # ---------- Предупреждение ----------
@@ -2307,6 +2430,52 @@ def run_plan_draft(patient: dict | None, complaint: str, analysis: str, doctor_n
         ),
     )
     return plan.parse_ai_plan(_response_text(resp), services)
+
+
+XRAY_STORE_SIDE = 1600         # px: копия рентгена в базе (для просмотра и PDF)
+
+
+def prepare_xray(uploaded) -> Image.Image:
+    """Открывает рентген. 16-битные PNG/TIFF (частый формат рентгенов) приводим
+    к 8 битам с растяжением яркости, иначе снимок получится белым."""
+    img = Image.open(uploaded)
+    if img.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
+        import numpy as np
+        arr = np.asarray(img, dtype="float32")
+        lo, hi = float(np.percentile(arr, 0.5)), float(np.percentile(arr, 99.5))
+        arr = (arr - lo) / max(hi - lo, 1.0) * 255.0
+        img = Image.fromarray(arr.clip(0, 255).astype("uint8"), mode="L")
+    img = img.convert("RGB")
+    img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+    return img
+
+
+def xray_to_b64(img: Image.Image) -> str:
+    small = img.copy()
+    small.thumbnail((XRAY_STORE_SIDE, XRAY_STORE_SIDE))
+    buf = io.BytesIO()
+    small.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def run_xray_analysis(patient: dict | None, img: Image.Image, xray_type: str, teeth: str,
+                      question: str) -> dict:
+    """Предварительное описание рентгена. В ИИ уходят снимок, возраст, анамнез,
+    зубная формула и вопрос врача; ФИО и телефон не отправляются."""
+    client = get_client(API_KEY)
+    parts = [xr.xray_prompt(xray_type, teeth, question)]
+    if patient:
+        parts.append("ДАННЫЕ ПАЦИЕНТА:\n" + case_context(patient, "(см. снимок)"))
+    resp = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=["\n\n".join(parts), img],
+        config=types.GenerateContentConfig(
+            system_instruction=xr.XRAY_INSTRUCTION,
+            temperature=0.2,
+            response_mime_type="application/json",
+        ),
+    )
+    return xr.parse_xray_reply(_response_text(resp))
 
 
 # --- 7. CSS ---
@@ -3132,6 +3301,7 @@ if not API_KEY:
 
 # --- 9. НАВИГАЦИЯ ---
 PAGE_NEW = "🔬 Новый анализ"
+PAGE_XRAY = "🩻 Рентген-снимок"
 PAGE_PATIENTS = "🗂 Пациенты"
 PAGE_APPTS = "📅 Записи на прием"
 PAGE_DOCTORS = "👥 Врачи"
@@ -3153,6 +3323,12 @@ def go_to_analysis(pid: int) -> None:
     ss["nav"] = PAGE_NEW
     ss["an_patient"] = pid
     ss.pop("last_record_id", None)
+
+
+def go_to_xray(pid: int) -> None:
+    ss["nav"] = PAGE_XRAY
+    ss["xr_patient"] = pid
+    ss.pop("last_xray_id", None)
 
 
 def patient_label(p: dict) -> str:
@@ -3180,7 +3356,7 @@ def missing_new_patient_fields(name: str, phone: str, year: int | None) -> list[
 with st.sidebar:
     st.image("https://cdn-icons-png.flaticon.com/512/3467/3467830.png", width=80)
     st.title("StomaAI PRO")
-    pages = [PAGE_NEW, PAGE_PATIENTS, PAGE_APPTS] + ([PAGE_STATS, PAGE_DOCTORS, PAGE_PRICES, PAGE_CLINIC, PAGE_BACKUP]
+    pages = [PAGE_NEW, PAGE_XRAY, PAGE_PATIENTS, PAGE_APPTS] + ([PAGE_STATS, PAGE_DOCTORS, PAGE_PRICES, PAGE_CLINIC, PAGE_BACKUP]
                                                      if me["is_admin"] else [])
     page = st.radio("Раздел", pages, key="nav")
     if me["is_admin"]:
@@ -3314,6 +3490,213 @@ def page_new_analysis() -> None:
                 st.button("🗂 Карточка пациента", on_click=go_to_card, args=(last[5],),
                           use_container_width=True, key="open_card_after")
         render_case_chat(last[0], get_patient(last[5], DID), last[3], last[4], f"new_{last[0]}")
+
+
+# --- 10b. РЕНТГЕН-СНИМКИ ---
+XRAY_LABEL = "🤖 Предварительное описание снимка ИИ (не является диагнозом)"
+
+
+def _log_xray_pdf(pid: int | None, name: str | None, xid: int) -> None:
+    log_action("xray_pdf", get_doctor(ss["doctor_id"]) if ss.get("doctor_id") else None,
+               pid, name, f"рентген №{xid}")
+
+
+def xray_pdf_button(x: dict, patient: dict, key: str, **kwargs) -> None:
+    pat = {k: patient.get(k) for k in ("name", "birth_year", "phone", "dental_formula")}
+    row = _run("SELECT x.image FROM xray_studies x JOIN patient_cards c ON c.id = x.patient_id "
+               "WHERE x.id = ? AND c.doctor_id = ?", (x["id"], DID), fetch="one")
+    lines = [xr.title_of(x["xray_type"], x["teeth"])]
+    if (x["question"] or "").strip():
+        lines.append(f"Вопрос врача: {x['question'].strip()}")
+    data = cached_pdf(
+        {"kind": "xray", "id": x["id"], "date": x["created"], "complaint": "\n".join(lines),
+         "analysis": x["report"], "doctor_note": x["doctor_note"],
+         "image": row[0] if row else None},
+        pat, me["full_name"], get_clinic(),
+    )
+    st.download_button(
+        "📥 Скачать PDF", data=data,
+        file_name=f"Rentgen_{safe_filename(pat['name'] or '')}_{x['created'][:10]}.pdf",
+        mime="application/pdf", key=key, on_click=_log_xray_pdf,
+        args=(patient.get("id"), pat["name"], x["id"]), **kwargs,
+    )
+
+
+def render_xray(x: dict, p: dict, key: str) -> None:
+    """Один снимок: изображение, описание ИИ, заключение врача, перенос в формулу, PDF."""
+    pid, xid = p["id"], x["id"]
+    c_img, c_txt = st.columns([0.45, 0.55])
+    with c_img:
+        img = get_xray_image(xid, DID)
+        if img is not None:
+            st.image(img, use_container_width=True)
+        if (x["question"] or "").strip():
+            st.caption(f"Вопрос врача: {x['question']}")
+    with c_txt:
+        st.markdown(f"#### {XRAY_LABEL}")
+        st.warning(xr.DISCLAIMER, icon="⚠️")
+        with st.container(border=True):
+            st.markdown(x["report"])
+
+    with st.form(f"xnote_{key}"):
+        note = st.text_area(
+            f"{DOCTOR_LABEL} по снимку (ваша оценка; в PDF идет перед описанием ИИ)",
+            x["doctor_note"] or "", height=110,
+        )
+        if st.form_submit_button("Сохранить заключение врача"):
+            save_xray_note(xid, DID, note.strip())
+            audit("xray_note", pid, p["name"], f"рентген №{xid}")
+            st.rerun()
+
+    allowed = {str(t) for t in UPPER_TEETH + LOWER_TEETH}
+    suggest = {t: c for t, c in xr.formula_suggestions(xr.findings_from_json(x["findings"])).items()
+               if t in allowed}
+    if suggest:
+        formula = parse_formula(p["dental_formula"])
+        with st.container(border=True):
+            st.markdown("**🦷 Перенести находки в зубную формулу**")
+            st.caption("ИИ может ошибиться. Отметьте только то, что вы сами видите на снимке. "
+                       "Находки с низкой уверенностью ИИ здесь не предлагаются.")
+            with st.form(f"xformula_{key}"):
+                picked = []
+                for t, code in suggest.items():
+                    now = formula.get(t)
+                    same = now == code
+                    label = (f"{t}: {code} ({TOOTH_STATUSES[code]})"
+                             + (" · уже в формуле" if same else
+                                f" · сейчас: {now} ({TOOTH_STATUSES[now]})" if now else ""))
+                    if st.checkbox(label, value=False, disabled=same, key=f"xf_{key}_{t}"):
+                        picked.append(t)
+                if st.form_submit_button("Перенести отмеченные"):
+                    if not picked:
+                        st.warning("Отметьте хотя бы один зуб")
+                    else:
+                        for t in picked:
+                            formula[t] = suggest[t]
+                        save_formula(pid, DID, formula)
+                        audit("xray_formula", pid, p["name"],
+                              f"рентген №{xid}: " + ", ".join(f"{t} {suggest[t]}" for t in picked))
+                        st.rerun()
+
+    c1, c2 = st.columns(2)
+    with c1:
+        xray_pdf_button(x, p, f"xpdf_{key}", use_container_width=True)
+    with c2:
+        sure = st.checkbox("Удалить этот снимок", key=f"xdel_chk_{key}")
+        if sure and st.button("Удалить безвозвратно", key=f"xdel_{key}"):
+            delete_xray(xid, DID)
+            audit("xray_delete", pid, p["name"], f"рентген №{xid} от {x['created']}")
+            if ss.get("last_xray_id") == xid:
+                ss.pop("last_xray_id")
+            st.rerun()
+
+
+def render_card_xrays(pid: int, p: dict) -> None:
+    xrays = list_xrays(pid, DID)
+    st.subheader(f"🩻 Рентген-снимки ({len(xrays)})" if xrays else "🩻 Рентген-снимки")
+    if not xrays:
+        st.write("Снимков пока нет. Нажмите «🩻 Анализ рентген-снимка» выше.")
+    for x in xrays:
+        tail = " · 🩺" if (x["doctor_note"] or "").strip() else ""
+        with st.expander(f"{x['created']} · {xr.title_of(x['xray_type'], x['teeth'])}{tail}"):
+            render_xray(x, p, f"card_{x['id']}")
+
+
+def page_xray() -> None:
+    st.title("🩻 Анализ рентгеновского снимка")
+    st.info("ИИ подготовит **предварительное описание** снимка: что видно по зубам, "
+            "пародонту и тканям вокруг. Это не диагноз: проверьте описание и добавьте "
+            "свое заключение. ФИО и телефон в ИИ не отправляются.")
+
+    patients = list_patients(DID)
+    by_id = {p["id"]: p for p in patients}
+    options = [NEW_PATIENT] + list(by_id)
+    if ss.get("xr_patient") not in options:
+        ss["xr_patient"] = NEW_PATIENT
+    sel = st.selectbox(
+        "Пациент (можно начать печатать имя для поиска)",
+        options,
+        format_func=lambda i: "➕ Новый пациент" if i == NEW_PATIENT else patient_label(by_id[i]),
+        key="xr_patient",
+    )
+    patient = get_patient(sel, DID) if sel != NEW_PATIENT else None
+    if patient:
+        st.button("🗂 Открыть карточку", on_click=go_to_card, args=(sel,), key="xr_open_card")
+
+    with st.form("xray_form", clear_on_submit=False):
+        if patient is None:
+            c1, c2, c3 = st.columns([0.4, 0.3, 0.3])
+            with c1:
+                new_name = st.text_input("ФИО или инициалы пациента *", max_chars=80)
+            with c2:
+                new_phone = st.text_input("Телефон *", max_chars=30, value="+998 ",
+                                          placeholder="+998 90 123 45 67")
+            with c3:
+                new_year = year_input("Год рождения *", None, "new_year_xr")
+        c1, c2 = st.columns([0.5, 0.5])
+        with c1:
+            up_file = st.file_uploader("Рентген-снимок (JPG, PNG, TIFF) *",
+                                       type=["jpg", "jpeg", "png", "tif", "tiff", "webp"])
+            st.caption("Снимок из программы рентгена сохраните как JPG или PNG. "
+                       "Фото экрана тоже подойдет, если оно резкое и без бликов.")
+        with c2:
+            xray_type = st.selectbox("Вид снимка", list(xr.XRAY_TYPES),
+                                     format_func=xr.XRAY_TYPES.get)
+            teeth = st.text_input("Зубы или участок (необязательно)", max_chars=120,
+                                  placeholder="например, 36, 37 или фронт нижней челюсти")
+            question = st.text_area("Что вас интересует (необязательно)", height=90,
+                                    max_chars=1000,
+                                    placeholder="например: есть ли очаг у корней 36?")
+        submitted = st.form_submit_button("Описать снимок ✨", use_container_width=True)
+
+    if submitted:
+        missing = (missing_new_patient_fields(new_name, new_phone, new_year)
+                   if patient is None else [])
+        if missing:
+            st.warning("Заполните: " + ", ".join(missing) + ".")
+        elif not up_file:
+            st.warning("Загрузите рентген-снимок.")
+        elif up_file.size > MAX_UPLOAD_MB * 1024 * 1024:
+            st.warning(f"Файл больше {MAX_UPLOAD_MB} МБ.")
+        else:
+            with st.spinner("ИИ изучает снимок..."):
+                try:
+                    img = prepare_xray(up_file)
+                    result = run_xray_analysis(patient or {"birth_year": new_year}, img,
+                                               xray_type, teeth, question)
+                    if not result["is_dental_xray"]:
+                        st.error("ИИ считает, что это не стоматологический рентген-снимок "
+                                 "или его нельзя разобрать. Загрузите другой файл. "
+                                 + (f"Комментарий ИИ: {result['quality'] or result['summary']}"
+                                    if (result["quality"] or result["summary"]) else ""))
+                    else:
+                        if patient is None:
+                            pid = create_patient(DID, new_name.strip(), new_year,
+                                                 new_phone.strip())
+                            name = new_name.strip()
+                            audit("create_patient", pid, name)
+                        else:
+                            pid, name = patient["id"], patient["name"]
+                        ss["last_xray_id"] = save_xray(
+                            pid, DID, xray_type, teeth.strip(), question.strip(),
+                            xr.report_markdown(result), result["findings"], xray_to_b64(img))
+                        audit("xray_analysis", pid, name, f"рентген №{ss['last_xray_id']}")
+                        ss["_select_xray_patient"] = pid
+                        st.rerun()
+                except Image.UnidentifiedImageError:
+                    st.error("Не удалось открыть файл. Загрузите снимок в JPG или PNG.")
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"Ошибка при анализе: {e}")
+
+    last_id = ss.get("last_xray_id")
+    last = get_xray(last_id, DID) if last_id else None
+    if last:
+        p = get_patient(last["patient_id"], DID)
+        if p:
+            st.divider()
+            st.subheader(f"Снимок: {p['name']} ({last['created']})")
+            st.caption("Описание сохранено в карточке пациента, раздел «🩻 Рентген-снимки».")
+            render_xray(last, p, f"new_{last['id']}")
 
 
 # --- 11. ПАЦИЕНТЫ ---
@@ -3885,8 +4268,11 @@ def render_card(pid: int) -> None:
     if (p["notes"] or "").strip():
         st.write(f"**Заметки:** {p['notes']}")
 
-    st.button("🔬 Новый анализ для этого пациента", type="primary",
-              on_click=go_to_analysis, args=(pid,))
+    b1, b2 = st.columns(2)
+    b1.button("🔬 Новый анализ для этого пациента", type="primary",
+              on_click=go_to_analysis, args=(pid,), use_container_width=True)
+    b2.button("🩻 Анализ рентген-снимка", on_click=go_to_xray, args=(pid,),
+              use_container_width=True)
 
     with st.expander("✏️ Изменить данные пациента"):
         with st.form(f"edit_{pid}"):
@@ -3918,6 +4304,9 @@ def render_card(pid: int) -> None:
 
     st.divider()
     render_card_plans(pid, p, visits)
+
+    st.divider()
+    render_card_xrays(pid, p)
 
     st.divider()
     st.subheader("📋 История визитов")
@@ -5071,12 +5460,16 @@ def page_stats() -> None:
 # Переходы, заказанные на прошлом шаге (менять ключ виджета можно только до его отрисовки)
 if "_select_patient" in ss:
     ss["an_patient"] = ss.pop("_select_patient")
+if "_select_xray_patient" in ss:
+    ss["xr_patient"] = ss.pop("_select_xray_patient")
 if "_open_patient" in ss:
     ss["card_patient"] = ss.pop("_open_patient")
     ss["patient_search"] = ""
 
 if page == PAGE_APPTS:
     page_appointments()
+elif page == PAGE_XRAY:
+    page_xray()
 elif page == PAGE_PATIENTS:
     page_patients()
 elif page == PAGE_STATS and me["is_admin"]:
