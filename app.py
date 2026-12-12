@@ -35,6 +35,7 @@ from PIL import Image
 import backup_core
 import booking_core as bk
 import plan_core as plan
+import stats_core as stats
 import telegram_core as tg
 
 # --- 0. НАСТРОЙКИ СТРАНИЦЫ (должно быть первым вызовом st.*) ---
@@ -483,6 +484,8 @@ AUDIT_ACTIONS = {
     "plan_paid": "💵 Отметил оплату по плану",
     "plan_delete": "🗑 Удалил план лечения",
     "plan_pdf": "📄 Скачал смету",
+    "stats_view": "📊 Смотрел статистику",
+    "stats_export": "📥 Скачал статистику (Excel)",
 }
 AUDIT_SHOW_LIMIT = 2000      # сколько последних записей показывать в журнале
 
@@ -3135,6 +3138,7 @@ PAGE_DOCTORS = "👥 Врачи"
 PAGE_CLINIC = "🏥 Клиника и PDF"
 PAGE_BACKUP = "🛡 Копии и журнал"
 PAGE_PRICES = "💰 Прайс-лист"
+PAGE_STATS = "📊 Статистика"
 NEW_PATIENT = 0          # пункт «Новый пациент» в списке выбора
 
 
@@ -3176,7 +3180,8 @@ def missing_new_patient_fields(name: str, phone: str, year: int | None) -> list[
 with st.sidebar:
     st.image("https://cdn-icons-png.flaticon.com/512/3467/3467830.png", width=80)
     st.title("StomaAI PRO")
-    pages = [PAGE_NEW, PAGE_PATIENTS, PAGE_APPTS] + ([PAGE_DOCTORS, PAGE_PRICES, PAGE_CLINIC, PAGE_BACKUP] if me["is_admin"] else [])
+    pages = [PAGE_NEW, PAGE_PATIENTS, PAGE_APPTS] + ([PAGE_STATS, PAGE_DOCTORS, PAGE_PRICES, PAGE_CLINIC, PAGE_BACKUP]
+                                                     if me["is_admin"] else [])
     page = st.radio("Раздел", pages, key="nav")
     if me["is_admin"]:
         n_pending = pending_doctors_count()
@@ -4792,6 +4797,277 @@ def audit_tab() -> None:
     )
 
 
+# --- СТАТИСТИКА (только администратор) ---
+STATS_VIEW_KEY = "_stats_logged"     # чтобы не писать в журнал при каждом клике
+
+
+def _rows(sql: str, params: tuple, keys: tuple) -> list[dict]:
+    return [dict(zip(keys, r)) for r in (_run(sql, params, fetch="all") or [])]
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def load_stats_data(d_from: str, d_to: str) -> dict:
+    """Все строки для статистики за период [d_from, d_to). Деньги: все согласованные
+    планы (нужны для «осталось оплатить»), отбор по датам делает stats_core."""
+    p = (d_from, d_to)
+    counted = ", ".join(f"'{s}'" for s in stats.COUNTED_PLAN_STATUSES)
+    return {
+        "cards": _rows("SELECT id, doctor_id, created FROM patient_cards "
+                       "WHERE created >= ? AND created < ?", p,
+                       ("id", "doctor_id", "created")),
+        "visits": _rows("SELECT v.id, v.patient_id, c.doctor_id, v.date, v.analysis, "
+                        "v.doctor_note FROM patients v "
+                        "LEFT JOIN patient_cards c ON c.id = v.patient_id "
+                        "WHERE v.date >= ? AND v.date < ?", p,
+                        ("id", "patient_id", "doctor_id", "date", "analysis", "doctor_note")),
+        "chats": _rows("SELECT ch.created, c.doctor_id FROM visit_chat ch "
+                       "JOIN patients v ON v.id = ch.visit_id "
+                       "LEFT JOIN patient_cards c ON c.id = v.patient_id "
+                       "WHERE ch.role = 'user' AND ch.created >= ? AND ch.created < ?", p,
+                       ("created", "doctor_id")),
+        "appts": _rows("SELECT id, doctor_id, start_at, status FROM appointments "
+                       "WHERE start_at >= ? AND start_at < ?", p,
+                       ("id", "doctor_id", "start_at", "status")),
+        "plans": _rows(f"SELECT id, doctor_id, status, discount, created FROM treatment_plans "
+                       f"WHERE status IN ({counted})", (),
+                       ("id", "doctor_id", "status", "discount", "created")),
+        "items": _rows(f"SELECT i.plan_id, i.name, i.qty, i.price, i.discount, i.done, "
+                       f"i.done_at, i.paid, i.paid_at, i.created FROM plan_items i "
+                       f"JOIN treatment_plans t ON t.id = i.plan_id "
+                       f"WHERE t.status IN ({counted})", (),
+                       ("plan_id", "name", "qty", "price", "discount", "done", "done_at",
+                        "paid", "paid_at", "created")),
+    }
+
+
+def _stats_period() -> tuple[date, date, str]:
+    today = bk.now_local().date()
+    c1, c2 = st.columns([1, 2])
+    with c1:
+        preset = st.selectbox("Период", stats.PRESETS, index=2, key="stats_preset")
+    start, end = stats.preset_range(preset, today)
+    with c2:
+        if preset == "Свой период":
+            picked = st.date_input("С какого по какое число", value=(start, end),
+                                   max_value=today, format="DD.MM.YYYY", key="stats_range")
+            if isinstance(picked, (list, tuple)) and len(picked) == 2:
+                start, end = picked
+            elif isinstance(picked, (list, tuple)) and len(picked) == 1:
+                start = end = picked[0]
+            else:
+                st.caption("Выберите в календаре две даты: начало и конец.")
+        else:
+            st.write("")
+            st.caption(f"📆 {start:%d.%m.%Y} — {end:%d.%m.%Y}")
+    title = f"{start:%d.%m.%Y}–{end:%d.%m.%Y}"
+    return start, end, title
+
+
+def _chart(data: dict[str, dict[str, int]], kind: str, as_line: bool = False,
+           colors: list[str] | None = None) -> None:
+    df = pd.DataFrame(data)
+    if df.empty or not df.to_numpy().any():
+        st.caption("Нет данных за период.")
+        return
+    df.index.name = {"day": "День", "week": "Неделя с", "month": "Месяц"}[kind]
+    opts = {"color": colors} if colors else {}
+    if as_line:
+        st.line_chart(df, **opts)
+    else:
+        st.bar_chart(df, stack=False, **opts)
+
+
+def _log_stats_export(title: str) -> None:
+    audit("stats_export", details=f"период {title}")
+
+
+def page_stats() -> None:
+    st.title("📊 Статистика клиники")
+    st.caption("Цифры по всем врачам клиники. Видит только администратор. "
+               "Обновляются раз в 2 минуты.")
+    start, end, title = _stats_period()
+    if start > end:
+        st.warning("Начало периода позже конца.")
+        return
+
+    doctors = {d["id"]: d for d in list_doctors()}
+    doc_ids = st.multiselect(
+        "Врачи", list(doctors), key="stats_doctors", placeholder="Все врачи",
+        format_func=lambda i: doctors[i]["full_name"] + ("" if doctors[i]["active"]
+                                                         else " (отключен)"))
+
+    view_key = (title, tuple(sorted(doc_ids)))
+    if ss.get(STATS_VIEW_KEY) != view_key:
+        ss[STATS_VIEW_KEY] = view_key
+        audit("stats_view", details=f"период {title}"
+              + (f"; врачи: {len(doc_ids)}" if doc_ids else ""))
+
+    d_from, d_to = stats.period_bounds(start, end)
+    try:
+        with st.spinner("Считаю..."):
+            data = load_stats_data(d_from, d_to)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Не удалось загрузить данные: {type(e).__name__}")
+        return
+
+    if doc_ids:
+        keep = set(doc_ids)
+        data = {k: [r for r in rows if r.get("doctor_id") in keep] for k, rows in data.items()}
+        plan_ids = {p["id"] for p in data["plans"]}
+        all_items = load_stats_data(d_from, d_to)["items"]
+        data["items"] = [i for i in all_items if i["plan_id"] in plan_ids]
+
+    cards, visits, chats = data["cards"], data["visits"], data["chats"]
+    appts, plans, items = data["appts"], data["plans"], data["items"]
+    ap = stats.appt_summary(appts)
+    mon = stats.money_summary(plans, items, start, end)
+
+    # --- Главные цифры ---
+    st.subheader("Главное за период")
+    k = st.columns(4)
+    k[0].metric("🆕 Новых пациентов", len(cards))
+    k[1].metric("🦷 Визитов (анализов ИИ)", len(visits))
+    k[2].metric("💬 Вопросов ИИ в чатах", len(chats))
+    k[3].metric("📅 Записей на прием", ap["total"])
+    k = st.columns(4)
+    k[0].metric("✅ Пришли", ap["done"])
+    k[1].metric("❌ Не пришли", ap["no_show"])
+    k[2].metric("📉 Доля неявок", stats.pct(ap["no_show_rate"]),
+                help="«Не пришел» среди отмеченных приемов (пришел + не пришел). "
+                     "Отмененные заранее записи не считаются.")
+    k[3].metric("🚫 Отменено", ap["cancelled"])
+    st.subheader(f"Деньги ({currency()})")
+    k = st.columns(4)
+    k[0].metric("🧾 Запланировано", money(mon["planned"]),
+                help=f"Сумма согласованных планов лечения, созданных в периоде "
+                     f"(планов: {mon['plans']}). Черновики и отмененные не считаются.")
+    k[1].metric("🛠 Выполнено", money(mon["done"]),
+                help="Услуги, отмеченные «выполнено» в этот период.")
+    k[2].metric("💵 Оплачено", money(mon["paid"]),
+                help="Услуги, отмеченные «оплачено» в этот период.")
+    k[3].metric("⏳ Осталось оплатить", money(mon["outstanding"]),
+                help="Долг по всем согласованным планам на сегодня, независимо от периода.")
+
+    # --- Графики ---
+    kind = stats.bucket_kind(start, end)
+    st.subheader(f"Динамика {stats.BUCKET_TITLES[kind]}")
+    g1, g2 = st.columns(2)
+    with g1:
+        st.caption("Пациенты и визиты")
+        _chart({
+            "Новые пациенты": stats.series(cards, "created", start, end, kind),
+            "Визиты": stats.series(visits, "date", start, end, kind),
+        }, kind, colors=["#7fb3e6", "#1f5fa8"])
+    with g2:
+        st.caption("Записи на прием")
+        _chart({
+            "Пришли": stats.series([a for a in appts if a["status"] == bk.DONE],
+                                   "start_at", start, end, kind),
+            "Не пришли": stats.series([a for a in appts if a["status"] == bk.NO_SHOW],
+                                      "start_at", start, end, kind),
+            "Отменено": stats.series([a for a in appts if a["status"] == bk.CANCELLED],
+                                     "start_at", start, end, kind),
+        }, kind, colors=["#2e9e5b", "#d64545", "#9aa0a6"])
+    disc = {p["id"]: p["discount"] for p in plans}
+    st.caption(f"Оплачено и выполнено, {currency()}")
+    _chart({
+        "Оплачено": stats.series([i for i in items if i["paid"]], "paid_at", start, end, kind,
+                                 value=lambda i: stats.item_net(i, disc.get(i["plan_id"], 0))),
+        "Выполнено": stats.series([i for i in items if i["done"]], "done_at", start, end, kind,
+                                  value=lambda i: stats.item_net(i, disc.get(i["plan_id"], 0))),
+    }, kind, as_line=True, colors=["#2e9e5b", "#1f5fa8"])
+
+    # --- По врачам ---
+    st.subheader("По врачам")
+    per_doc: dict = {}
+
+    def row_for(did):
+        if did not in per_doc:
+            d = doctors.get(did)
+            per_doc[did] = {"Врач": d["full_name"] if d else "Без врача",
+                            "Новых пациентов": 0, "Визитов": 0, "Вопросов ИИ": 0,
+                            "Записей": 0, "Пришли": 0, "Не пришли": 0, "Доля неявок": "—",
+                            "Запланировано": 0, "Оплачено": 0, "Осталось оплатить": 0}
+        return per_doc[did]
+
+    for c in cards:
+        row_for(c["doctor_id"])["Новых пациентов"] += 1
+    for v in visits:
+        row_for(v["doctor_id"])["Визитов"] += 1
+    for c in chats:
+        row_for(c["doctor_id"])["Вопросов ИИ"] += 1
+    appts_by_doc: dict = {}
+    for a in appts:
+        appts_by_doc.setdefault(a["doctor_id"], []).append(a)
+    for did, rows in appts_by_doc.items():
+        s = stats.appt_summary(rows)
+        r = row_for(did)
+        r.update({"Записей": s["total"], "Пришли": s["done"], "Не пришли": s["no_show"],
+                  "Доля неявок": stats.pct(s["no_show_rate"])})
+    for did, m in mon["per_doctor"].items():
+        if any(m.values()):
+            r = row_for(did)
+            r.update({"Запланировано": m["planned"], "Оплачено": m["paid"],
+                      "Осталось оплатить": m["outstanding"]})
+    doc_table = sorted(per_doc.values(), key=lambda r: (-r["Визитов"], r["Врач"]))
+    if doc_table:
+        st.dataframe(doc_table, use_container_width=True, hide_index=True,
+                     column_config={c: st.column_config.NumberColumn(format="localized")
+                                    for c in ("Запланировано", "Оплачено", "Осталось оплатить")})
+    else:
+        st.caption("Нет данных за период.")
+
+    # --- Топы ---
+    t1, t2 = st.columns(2)
+    with t1:
+        st.subheader("Частые диагнозы (МКБ-10)")
+        diag, without = stats.top_diagnoses(visits)
+        if diag:
+            st.dataframe(diag, use_container_width=True, hide_index=True)
+        else:
+            st.caption("Коды МКБ-10 в заключениях за период не найдены.")
+        if without:
+            st.caption(f"Визитов без кода МКБ-10 в заключении: {without}. Код берется из "
+                       "заключения врача, а если его там нет, из заключения ИИ.")
+    with t2:
+        st.subheader("Частые услуги")
+        serv = stats.top_services(plans, items, start, end)
+        if serv:
+            st.dataframe(serv, use_container_width=True, hide_index=True,
+                         column_config={"Сумма выполненного": st.column_config.NumberColumn(
+                             format="localized")})
+        else:
+            st.caption("За период в согласованных планах нет услуг.")
+
+    # --- Excel ---
+    summary = [
+        {"Показатель": "Период", "Значение": title},
+        {"Показатель": "Врачи", "Значение": ", ".join(doctors[i]["full_name"] for i in doc_ids)
+         if doc_ids else "все"},
+        {"Показатель": "Новых пациентов", "Значение": len(cards)},
+        {"Показатель": "Визитов (анализов ИИ)", "Значение": len(visits)},
+        {"Показатель": "Вопросов ИИ в чатах", "Значение": len(chats)},
+        {"Показатель": "Записей на прием", "Значение": ap["total"]},
+        {"Показатель": "Пришли", "Значение": ap["done"]},
+        {"Показатель": "Не пришли", "Значение": ap["no_show"]},
+        {"Показатель": "Отменено", "Значение": ap["cancelled"]},
+        {"Показатель": "Доля неявок", "Значение": stats.pct(ap["no_show_rate"])},
+        {"Показатель": f"Запланировано, {currency()}", "Значение": mon["planned"]},
+        {"Показатель": f"Выполнено, {currency()}", "Значение": mon["done"]},
+        {"Показатель": f"Оплачено, {currency()}", "Значение": mon["paid"]},
+        {"Показатель": f"Осталось оплатить (на сегодня), {currency()}",
+         "Значение": mon["outstanding"]},
+    ]
+    xlsx = stats.build_excel([("Итоги", summary), ("По врачам", doc_table),
+                              ("Диагнозы МКБ-10", diag), ("Услуги", serv)])
+    st.download_button(
+        "📥 Скачать отчет в Excel", data=xlsx, type="primary",
+        file_name=f"StomaAI_statistika_{start:%Y-%m-%d}_{end:%Y-%m-%d}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        on_click=_log_stats_export, args=(title,),
+    )
+
+
 # Переходы, заказанные на прошлом шаге (менять ключ виджета можно только до его отрисовки)
 if "_select_patient" in ss:
     ss["an_patient"] = ss.pop("_select_patient")
@@ -4803,6 +5079,8 @@ if page == PAGE_APPTS:
     page_appointments()
 elif page == PAGE_PATIENTS:
     page_patients()
+elif page == PAGE_STATS and me["is_admin"]:
+    page_stats()
 elif page == PAGE_DOCTORS and me["is_admin"]:
     page_doctors()
 elif page == PAGE_PRICES and me["is_admin"]:
