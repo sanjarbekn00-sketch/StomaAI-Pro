@@ -1,0 +1,6 @@
+# Настройки Streamlit (без секретов, их место в secrets.toml).
+
+[server]
+# Раздает папку static/ по адресу <приложение>/app/static/...
+# Нужно для значка на главном экране телефона (manifest.json и иконки).
+enableStaticServing = true

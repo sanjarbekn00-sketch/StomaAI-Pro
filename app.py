@@ -2584,6 +2584,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 mobile_ui.apply_styles()   # мобильная версия: стили только для узкого экрана
+mobile_ui.install_home_screen()   # значок на главном экране Android и iPhone
 
 
 def render_footer() -> None:
