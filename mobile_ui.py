@@ -4,10 +4,15 @@
     import mobile_ui
     mobile_ui.apply_styles()                 # один раз, после set_page_config
     mobile_ui.close_sidebar_on_change(page)  # сразу после выбора раздела в меню
+    mobile_ui.install_home_screen()          # значок на главном экране телефона
 
 Стили действуют только на узком экране (телефон, до 640 px), на компьютере
 интерфейс остается прежним.
 """
+
+import base64
+from functools import lru_cache
+from pathlib import Path
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -16,6 +21,12 @@ PHONE_MAX_WIDTH = 640    # px: до этой ширины считаем экр�
 
 _CSS = f"""
 <style>
+/* Служебные скрипты (высота 0) не должны оставлять пустую строку */
+[data-testid="stElementContainer"][height="0px"]:has(> iframe),
+[data-testid="stElementContainer"]:has(> iframe[height="0"]) {{
+  position: absolute !important; width: 0 !important; height: 0 !important;
+  overflow: hidden !important; margin: 0 !important;
+}}
 @media (max-width: {PHONE_MAX_WIDTH}px) {{
   /* Меньше пустого места сверху и по бокам */
   [data-testid="stMainBlockContainer"], .block-container {{
@@ -148,3 +159,89 @@ def close_sidebar_on_change(page: str, key: str = "_mobile_last_page") -> None:
     # Номер в комментарии делает HTML каждый раз новым, чтобы скрипт выполнился снова
     with st.sidebar:
         components.html(_CLOSE_JS % (PHONE_MAX_WIDTH, n), height=0)
+
+
+# ---------- Значок на главном экране (Android и iPhone) ----------
+
+_STATIC = Path(__file__).resolve().parent / "static"
+THEME_COLOR = "#0e7490"
+
+# Streamlit сам не умеет добавлять теги в <head> страницы, поэтому скрипт
+# дописывает их в документ верхнего уровня: ссылку на manifest.json (Android:
+# «Установить приложение»), иконку и мета-теги для iPhone («На экран Домой»).
+# Файлы лежат в папке static/ (включено в .streamlit/config.toml). Адрес папки
+# отличается локально (/app/static/) и на Streamlit Cloud (/~/+/app/static/),
+# поэтому скрипт пробует оба и берет тот, что отвечает.
+_PWA_JS = """
+<script>
+(function () {
+  var app = window.parent, top;
+  try { top = window.top; void top.document.head; } catch (e) { top = app; }
+  var doc = top.document;
+  if (doc.querySelector('link[data-stomaai-pwa]')) return;
+
+  var loc = app.location;
+  var m = loc.pathname.match(/^(.*\\/~\\/\\+\\/)/);
+  var bases = [loc.origin + (m ? m[1] : '/') + 'app/static/'];
+  if (m) bases.push(loc.origin + '/app/static/');
+
+  function tag(name, attrs) {
+    var el = doc.createElement(name);
+    for (var k in attrs) el.setAttribute(k, attrs[k]);
+    el.setAttribute('data-stomaai-pwa', '1');
+    doc.head.appendChild(el);
+    return el;
+  }
+  function meta(name, content) {
+    var old = doc.querySelector('meta[name="' + name + '"]');
+    if (old) old.setAttribute('content', content);
+    else tag('meta', {name: name, content: content});
+  }
+
+  meta('theme-color', '%(theme)s');
+  meta('mobile-web-app-capable', 'yes');
+  meta('apple-mobile-web-app-capable', 'yes');
+  meta('apple-mobile-web-app-title', 'StomaAI');
+  meta('apple-mobile-web-app-status-bar-style', 'default');
+  meta('application-name', 'StomaAI PRO');
+  var apple = tag('link', {rel: 'apple-touch-icon', sizes: '180x180', href: '%(apple)s'});
+
+  function tryBase(i) {
+    if (i >= bases.length) return;
+    fetch(bases[i] + 'manifest.json', {credentials: 'same-origin', cache: 'no-cache'})
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
+      .then(function (j) {
+        if (!j || !j.icons) return Promise.reject();
+        doc.querySelectorAll('link[rel="manifest"]').forEach(function (l) { l.remove(); });
+        tag('link', {rel: 'manifest', href: bases[i] + 'manifest.json'});
+        apple.setAttribute('href', bases[i] + 'apple-touch-icon.png');
+      })
+      .catch(function () { tryBase(i + 1); });
+  }
+  tryBase(0);
+})();
+</script>
+"""
+
+
+@lru_cache(maxsize=1)
+def _apple_icon_data_url() -> str:
+    """Иконка для iPhone прямо в странице: работает, даже если static/ недоступна."""
+    try:
+        raw = (_STATIC / "apple-touch-icon.png").read_bytes()
+    except OSError:
+        return ""
+    return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+
+
+def install_home_screen() -> None:
+    """Добавляет на страницу всё, что нужно для значка на главном экране телефона.
+
+    Android (Chrome): меню ⋮ → «Установить приложение» / «Добавить на главный экран».
+    iPhone (Safari): кнопка «Поделиться» → «На экран Домой».
+    Значок открывает приложение без адресной строки, как обычную программу.
+    """
+    components.html(
+        _PWA_JS % {"theme": THEME_COLOR, "apple": _apple_icon_data_url()},
+        height=0,
+    )

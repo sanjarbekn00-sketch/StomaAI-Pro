@@ -1,0 +1,60 @@
+// StomaAI PRO для Android: окно с приложением клиники (WebView).
+// Сборка: gradle assembleRelease (см. .github/workflows/android.yml).
+
+plugins {
+    id "com.android.application"
+}
+
+def cfg = new Properties()
+rootProject.file("config.properties").withInputStream { cfg.load(it) }
+def appUrl = (System.getenv("APP_URL") ?: cfg.getProperty("appUrl")).trim()
+def buildNumber = (System.getenv("BUILD_NUMBER") ?: "1") as Integer
+
+// Ключ подписи. Если в GitHub заданы секреты ANDROID_KEYSTORE_BASE64 и
+// ANDROID_KEYSTORE_PASSWORD, сборка подписывается постоянным ключом, и новые
+// версии ставятся поверх старых. Без них используется временный ключ.
+def keystorePath = System.getenv("ANDROID_KEYSTORE_FILE")
+def keystorePass = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+def hasReleaseKey = keystorePath && keystorePass && file(keystorePath).exists()
+
+android {
+    namespace "uz.stomaai.pro"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "uz.stomaai.pro"
+        minSdk 24
+        targetSdk 34
+        versionCode buildNumber
+        versionName "1.0.${buildNumber}"
+        resValue "string", "app_url", appUrl
+    }
+
+    signingConfigs {
+        if (hasReleaseKey) {
+            release {
+                storeFile file(keystorePath)
+                storePassword keystorePass
+                keyAlias System.getenv("ANDROID_KEY_ALIAS") ?: "stomaai"
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD") ?: keystorePass
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig hasReleaseKey ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}

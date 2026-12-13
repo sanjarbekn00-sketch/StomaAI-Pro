@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StomaAI PRO</title>
+<style>
+  body {font-family: system-ui, -apple-system, Roboto, sans-serif; margin: 0; padding: 28px 20px;
+        color: #1f2937; background: #fff;}
+  .box {max-width: 460px; margin: 0 auto; text-align: center;}
+  .icon {font-size: 56px;}
+  h1 {font-size: 22px; margin: 12px 0 8px;}
+  p {color: #4b5563; line-height: 1.45;}
+  button {display: block; width: 100%; min-height: 48px; margin: 12px 0; border: 0; border-radius: 10px;
+          font-size: 17px; background: #0e7490; color: #fff;}
+  button.link {background: none; color: #0e7490; min-height: 40px;}
+  input {width: 100%; box-sizing: border-box; font-size: 16px; padding: 12px; border: 1px solid #cbd5e1;
+         border-radius: 10px; margin-top: 6px;}
+  label {display: block; text-align: left; font-size: 14px; color: #4b5563; margin-top: 16px;}
+  .err {color: #b91c1c; min-height: 20px; font-size: 14px; text-align: left;}
+  .hidden {display: none;}
+</style>
+</head>
+<body>
+<div class="box">
+  <div id="offline">
+    <div class="icon">📡</div>
+    <h1>Нет связи с приложением</h1>
+    <p>Проверьте интернет на телефоне и нажмите «Повторить». Если приложение долго не открывали,
+       сервер может просыпаться до минуты.</p>
+    <button onclick="StomaApp.retry()">Повторить</button>
+    <button class="link" onclick="showSettings()">Изменить адрес приложения</button>
+  </div>
+  <div id="settings" class="hidden">
+    <div class="icon">⚙️</div>
+    <h1>Адрес приложения</h1>
+    <p>Обычно менять его не нужно.</p>
+    <label for="url">Адрес</label>
+    <input id="url" type="url" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div id="err" class="err"></div>
+    <button onclick="save()">Сохранить и открыть</button>
+    <button class="link" onclick="reset()">Вернуть адрес по умолчанию</button>
+    <button class="link" onclick="StomaApp.retry()">Отмена</button>
+  </div>
+</div>
+<script>
+  function showSettings() {
+    document.getElementById('offline').classList.add('hidden');
+    document.getElementById('settings').classList.remove('hidden');
+    document.getElementById('url').value = StomaApp.getUrl();
+  }
+  function save() {
+    var ok = StomaApp.saveUrl(document.getElementById('url').value);
+    document.getElementById('err').textContent = ok ? '' : 'Похоже, адрес написан с ошибкой';
+  }
+  function reset() {
+    document.getElementById('url').value = StomaApp.getDefaultUrl();
+    save();
+  }
+  if (location.search.indexOf('settings=1') >= 0) showSettings();
+</script>
+</body>
+</html>
